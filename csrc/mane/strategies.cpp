@@ -1,0 +1,357 @@
+#include "mane/strategies.hpp"
+#include "mane/metal_kernels.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+namespace mane {
+
+namespace {
+
+mx::array sample_antithetic_noise(int popsize, int num_dims, const mx::array& key) {
+  int half = popsize / 2;
+  if (half == 0) {
+    return mx::random::normal({popsize, num_dims}, mx::float32, key);
+  }
+  auto [k1, k2] = mx::random::split(key);
+  auto z_half = mx::random::normal({half, num_dims}, mx::float32, k1);
+  if (popsize % 2 == 0) {
+    return mx::concatenate({z_half, -z_half}, 0);
+  }
+  auto z_extra = mx::random::normal({1, num_dims}, mx::float32, k2);
+  return mx::concatenate({z_half, -z_half, z_extra}, 0);
+}
+
+std::pair<mx::array, mx::array> update_best(
+    const mx::array& prev_best_params,
+    const mx::array& prev_best_fitness,
+    const mx::array& solutions,
+    const mx::array& fitness) {
+  auto best_idx = mx::argmax(fitness);
+  auto gen_best_fitness = mx::take(fitness, best_idx);
+  auto gen_best_params = mx::squeeze(mx::take(solutions, mx::reshape(best_idx, {1}), 0), 0);
+  auto improved = gen_best_fitness > prev_best_fitness;
+  auto best_fitness = mx::where(improved, gen_best_fitness, prev_best_fitness);
+  auto best_params = mx::where(improved, gen_best_params, prev_best_params);
+  return {best_params, best_fitness};
+}
+
+mx::array resolve_init_mean(int num_dims, const std::optional<mx::array>& init_mean) {
+  if (!init_mean.has_value()) {
+    return mx::zeros({num_dims}, mx::float32);
+  }
+  auto m = mx::astype(mx::reshape(*init_mean, {num_dims}), mx::float32);
+  return m;
+}
+
+void validate_dims_pop(int num_dims, int popsize, const char* name) {
+  if (num_dims <= 0) {
+    throw std::invalid_argument(std::string(name) + ": num_dims must be > 0");
+  }
+  if (popsize <= 0) {
+    throw std::invalid_argument(std::string(name) + ": popsize must be > 0");
+  }
+}
+
+} // namespace
+
+// ============================================================================
+// Fitness Shaping Utilities
+// ============================================================================
+
+mx::array centered_rank_shaping(const mx::array& fitness) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {-1});
+  int n = f.shape(0);
+  if (n <= 1) {
+    return mx::zeros({n}, mx::float32);
+  }
+  auto ranks = mx::astype(mx::argsort(mx::argsort(f)), mx::float32);
+  return ranks / mx::array(static_cast<float>(n - 1), mx::float32) -
+         mx::array(0.5f, mx::float32);
+}
+
+mx::array snes_utility_shaping(const mx::array& fitness) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {-1});
+  int n = f.shape(0);
+  if (n <= 1) {
+    return mx::zeros({n}, mx::float32);
+  }
+
+  // Precompute canonical SNES utility curve for sorted ascending indices k = 0..n-1
+  std::vector<float> util(static_cast<size_t>(n), 0.0f);
+  float log_half_plus_one = std::log(static_cast<float>(n) * 0.5f + 1.0f);
+  float sum_u = 0.0f;
+  for (int k = 0; k < n; ++k) {
+    int rank_from_best = n - k;  // 1 for best (k = n - 1), n for worst (k = 0)
+    float v = std::max(0.0f, log_half_plus_one - std::log(static_cast<float>(rank_from_best)));
+    util[static_cast<size_t>(k)] = v;
+    sum_u += v;
+  }
+  float inv_n = 1.0f / static_cast<float>(n);
+  if (sum_u > 0.0f) {
+    for (float& v : util) {
+      v = (v / sum_u) - inv_n;
+    }
+  }
+
+  auto util_table = mx::array(util.data(), {n}, mx::float32);
+  auto ranks = mx::argsort(mx::argsort(f));
+  return mx::take(util_table, ranks);
+}
+
+mx::array zscore_shaping(const mx::array& fitness, float eps) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {-1});
+  auto mu = mx::mean(f);
+  auto centered = f - mu;
+  auto std_dev = mx::sqrt(mx::mean(mx::square(centered)) + mx::array(eps, mx::float32));
+  return centered / std_dev;
+}
+
+// ============================================================================
+// 1. SimpleGA
+// ============================================================================
+
+SimpleGAState simple_ga_init(
+    const SimpleGAConfig& config,
+    uint64_t seed,
+    const std::optional<mx::array>& init_mean) {
+  validate_dims_pop(config.num_dims, config.popsize, "SimpleGA");
+  auto key = mx::random::key(seed);
+  auto [next_key, init_key] = mx::random::split(key);
+
+  auto center = resolve_init_mean(config.num_dims, init_mean);
+  auto noise = mx::random::normal({config.popsize, config.num_dims}, mx::float32, init_key);
+  auto pop = center + mx::array(config.init_std, mx::float32) * noise;
+
+  return SimpleGAState{
+      pop,
+      center,
+      mx::array(-std::numeric_limits<float>::infinity(), mx::float32),
+      mx::array(config.sigma_init, mx::float32),
+      mx::array(0, mx::int32),
+      next_key};
+}
+
+std::pair<mx::array, SimpleGAState> simple_ga_ask(
+    const SimpleGAState& state,
+    const SimpleGAConfig& /*config*/) {
+  return {state.population, state};
+}
+
+SimpleGAState simple_ga_tell(
+    const SimpleGAState& state,
+    const mx::array& solutions,
+    const mx::array& fitness,
+    const SimpleGAConfig& config) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
+  auto [best_params, best_fitness] =
+      update_best(state.best_params, state.best_fitness, solutions, f);
+
+  int num_elites = std::max(
+      1,
+      std::min(
+          config.popsize,
+          static_cast<int>(std::round(config.elite_ratio * config.popsize))));
+  int num_children = config.popsize - num_elites;
+
+  // Sort indices descending by fitness (best first)
+  auto sorted_desc = mx::argsort(-f);
+  auto elite_indices = mx::slice(sorted_desc, {0}, {num_elites}, {1});
+  auto elites = mx::take(solutions, elite_indices, 0);
+
+  auto [next_key, k_work] = mx::random::split(state.rng_key);
+  mx::array next_pop = elites;
+
+  if (num_children > 0) {
+    auto [k_parent1, k_rest] = mx::random::split(k_work);
+    auto [k_parent2, k_rest2] = mx::random::split(k_rest);
+    auto [k_cross, k_mut] = mx::random::split(k_rest2);
+
+    auto p1_idx = mx::random::randint(0, num_elites, {num_children}, mx::int32, k_parent1);
+    auto children = mx::take(elites, p1_idx, 0);
+
+    if (config.crossover_rate > 0.0f && num_elites > 1) {
+      auto p2_idx = mx::random::randint(0, num_elites, {num_children}, mx::int32, k_parent2);
+      auto parents2 = mx::take(elites, p2_idx, 0);
+      auto cross_mask = mx::random::uniform({num_children, config.num_dims}, mx::float32, k_cross) <
+                        mx::array(config.crossover_rate * 0.5f, mx::float32);
+      children = mx::where(cross_mask, parents2, children);
+    }
+
+    auto mutation = mx::random::normal({num_children, config.num_dims}, mx::float32, k_mut);
+    children = children + state.sigma * mutation;
+    next_pop = mx::concatenate({elites, children}, 0);
+  }
+
+  auto next_sigma = mx::maximum(
+      state.sigma * mx::array(config.sigma_decay, mx::float32),
+      mx::array(config.sigma_min, mx::float32));
+  auto next_gen = state.generation + mx::array(1, mx::int32);
+
+  return SimpleGAState{next_pop, best_params, best_fitness, next_sigma, next_gen, next_key};
+}
+
+// ============================================================================
+// 2. OpenAI-ES
+// ============================================================================
+
+OpenAIESState openai_es_init(
+    const OpenAIESConfig& config,
+    uint64_t seed,
+    const std::optional<mx::array>& init_mean) {
+  validate_dims_pop(config.num_dims, config.popsize, "OpenAIES");
+  auto mean = resolve_init_mean(config.num_dims, init_mean);
+  return OpenAIESState{
+      mean,
+      mx::zeros({config.num_dims}, mx::float32),
+      mx::zeros({config.num_dims}, mx::float32),
+      mx::array(config.sigma_init, mx::float32),
+      mean,
+      mx::array(-std::numeric_limits<float>::infinity(), mx::float32),
+      mx::array(0, mx::int32),
+      mx::random::key(seed)};
+}
+
+std::pair<mx::array, OpenAIESState> openai_es_ask(
+    const OpenAIESState& state,
+    const OpenAIESConfig& config) {
+  auto [next_key, noise_key] = mx::random::split(state.rng_key);
+  auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
+  auto solutions = state.mean + state.sigma * eps;
+
+  OpenAIESState next_state = state;
+  next_state.rng_key = next_key;
+  return {solutions, next_state};
+}
+
+OpenAIESState openai_es_tell(
+    const OpenAIESState& state,
+    const mx::array& solutions,
+    const mx::array& fitness,
+    const OpenAIESConfig& config) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
+  auto [best_params, best_fitness] =
+      update_best(state.best_params, state.best_fitness, solutions, f);
+
+  auto shaped = config.use_rank_shaping ? centered_rank_shaping(f) : zscore_shaping(f);
+
+  // Normalized perturbations eps = (solutions - mean) / sigma
+  auto eps = (solutions - state.mean) / state.sigma;
+
+  // Ascent gradient estimate: (1 / (popsize * sigma)) * (shaped @ eps)
+  auto inv_scale = mx::array(1.0f / static_cast<float>(config.popsize), mx::float32) / state.sigma;
+  auto grad = mx::matmul(shaped, eps) * inv_scale;
+  if (config.l2_decay > 0.0f) {
+    grad = grad - mx::array(config.l2_decay, mx::float32) * state.mean;
+  }
+
+  auto next_gen = state.generation + mx::array(1, mx::int32);
+  auto [next_mean, next_m, next_v] = kernels::fused_adam_ascent(
+      state.mean,
+      state.m,
+      state.v,
+      grad,
+      next_gen,
+      config.lr,
+      config.beta1,
+      config.beta2,
+      config.eps);
+
+  auto next_sigma = mx::maximum(
+      state.sigma * mx::array(config.sigma_decay, mx::float32),
+      mx::array(config.sigma_min, mx::float32));
+
+  return OpenAIESState{
+      next_mean,
+      next_m,
+      next_v,
+      next_sigma,
+      best_params,
+      best_fitness,
+      next_gen,
+      state.rng_key};
+}
+
+// ============================================================================
+// 3. SNES (Separable Natural Evolution Strategies)
+// ============================================================================
+
+SNESState snes_init(
+    const SNESConfig& config,
+    uint64_t seed,
+    const std::optional<mx::array>& init_mean) {
+  validate_dims_pop(config.num_dims, config.popsize, "SNES");
+  if (config.sigma_init <= 0.0f) {
+    throw std::invalid_argument("SNES: sigma_init must be > 0");
+  }
+  auto mean = resolve_init_mean(config.num_dims, init_mean);
+  float log_s0 = std::log(config.sigma_init);
+  auto log_sigma = mx::full({config.num_dims}, mx::array(log_s0, mx::float32));
+  return SNESState{
+      mean,
+      log_sigma,
+      mean,
+      mx::array(-std::numeric_limits<float>::infinity(), mx::float32),
+      mx::array(0, mx::int32),
+      mx::random::key(seed)};
+}
+
+std::pair<mx::array, SNESState> snes_ask(
+    const SNESState& state,
+    const SNESConfig& config) {
+  auto [next_key, noise_key] = mx::random::split(state.rng_key);
+  auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
+  auto sigma = mx::exp(state.log_sigma);
+  auto solutions = state.mean + sigma * eps;
+
+  SNESState next_state = state;
+  next_state.rng_key = next_key;
+  return {solutions, next_state};
+}
+
+SNESState snes_tell(
+    const SNESState& state,
+    const mx::array& solutions,
+    const mx::array& fitness,
+    const SNESConfig& config) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
+  auto [best_params, best_fitness] =
+      update_best(state.best_params, state.best_fitness, solutions, f);
+
+  auto u = snes_utility_shaping(f);  // (popsize,)
+  auto sigma = mx::exp(state.log_sigma);
+  auto eps = (solutions - state.mean) / sigma;
+
+  auto grad_mean = mx::matmul(u, eps);                                 // (num_dims,)
+  auto grad_sigma = mx::matmul(u, mx::square(eps) - mx::array(1.0f));  // (num_dims,)
+
+  float lr_sigma = config.lr_sigma;
+  if (lr_sigma <= 0.0f) {
+    float d = static_cast<float>(config.num_dims);
+    lr_sigma = (3.0f + std::log(d)) / (5.0f * std::sqrt(d));
+  }
+
+  auto [next_mean, next_log_sigma] = kernels::fused_snes_update(
+      state.mean,
+      state.log_sigma,
+      grad_mean,
+      grad_sigma,
+      config.lr_mean,
+      lr_sigma,
+      std::log(config.sigma_min),
+      std::log(config.sigma_max));
+
+  auto next_gen = state.generation + mx::array(1, mx::int32);
+  return SNESState{
+      next_mean,
+      next_log_sigma,
+      best_params,
+      best_fitness,
+      next_gen,
+      state.rng_key};
+}
+
+} // namespace mane

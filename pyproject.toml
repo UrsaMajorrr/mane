@@ -1,0 +1,30 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.0", "mlx>=0.20"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "mane"
+version = "0.1.0"
+description = "MANE: Minimal MLX-Accelerated NeuroEvolution library with a C++20/Metal functional core"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "nanobind>=2.0",
+    "scikit-build-core>=0.10",
+    "ninja",
+]
+
+[tool.scikit-build]
+minimum-version = "0.10"
+wheel.packages = ["python/mane"]
+cmake.build-type = "Release"
+build.verbose = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
