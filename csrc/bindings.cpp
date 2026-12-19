@@ -5,6 +5,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "mane/benchmarks.hpp"
+#include "mane/neat.hpp"
 #include "mane/strategies.hpp"
 
 namespace nb = nanobind;
@@ -351,6 +352,125 @@ NB_MODULE(_core, m) {
       &mane::cartpole_rollout_mlp,
       nb::arg("params"),
       nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 500);
+
+  // --------------------------------------------------------------------------
+  // NEAT (Topology-Evolving NeuroEvolution with Fused Metal CSR Evaluation)
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::NeatNodeType>(m, "NeatNodeType")
+      .value("Input", mane::NeatNodeType::Input)
+      .value("Hidden", mane::NeatNodeType::Hidden)
+      .value("Output", mane::NeatNodeType::Output);
+
+  nb::enum_<mane::NeatActivation>(m, "NeatActivation")
+      .value("Identity", mane::NeatActivation::Identity)
+      .value("Tanh", mane::NeatActivation::Tanh)
+      .value("Sigmoid", mane::NeatActivation::Sigmoid)
+      .value("ReLU", mane::NeatActivation::ReLU);
+
+  nb::class_<mane::NeatNodeGene>(m, "NeatNodeGene")
+      .def(nb::init<>())
+      .def_rw("id", &mane::NeatNodeGene::id)
+      .def_rw("type", &mane::NeatNodeGene::type)
+      .def_rw("bias", &mane::NeatNodeGene::bias)
+      .def_rw("activation", &mane::NeatNodeGene::activation);
+
+  nb::class_<mane::NeatConnGene>(m, "NeatConnGene")
+      .def(nb::init<>())
+      .def_rw("in_node", &mane::NeatConnGene::in_node)
+      .def_rw("out_node", &mane::NeatConnGene::out_node)
+      .def_rw("weight", &mane::NeatConnGene::weight)
+      .def_rw("enabled", &mane::NeatConnGene::enabled)
+      .def_rw("innovation", &mane::NeatConnGene::innovation);
+
+  nb::class_<mane::NeatGenome>(m, "NeatGenome")
+      .def_ro("nodes", &mane::NeatGenome::nodes)
+      .def_ro("connections", &mane::NeatGenome::connections)
+      .def_ro("fitness", &mane::NeatGenome::fitness)
+      .def_ro("species_id", &mane::NeatGenome::species_id)
+      .def_prop_ro("num_hidden", &mane::NeatGenome::num_hidden)
+      .def_prop_ro("num_enabled_connections", &mane::NeatGenome::num_enabled_connections);
+
+  nb::class_<mane::NeatConfig>(m, "NeatConfig")
+      .def(nb::init<>())
+      .def_rw("num_inputs", &mane::NeatConfig::num_inputs)
+      .def_rw("num_outputs", &mane::NeatConfig::num_outputs)
+      .def_rw("popsize", &mane::NeatConfig::popsize)
+      .def_rw("max_nodes", &mane::NeatConfig::max_nodes)
+      .def_rw("max_conns", &mane::NeatConfig::max_conns)
+      .def_rw("hidden_activation", &mane::NeatConfig::hidden_activation)
+      .def_rw("output_activation", &mane::NeatConfig::output_activation)
+      .def_rw("initial_full_connect", &mane::NeatConfig::initial_full_connect)
+      .def_rw("weight_init_std", &mane::NeatConfig::weight_init_std)
+      .def_rw("weight_mutate_rate", &mane::NeatConfig::weight_mutate_rate)
+      .def_rw("weight_perturb_rate", &mane::NeatConfig::weight_perturb_rate)
+      .def_rw("weight_mutate_power", &mane::NeatConfig::weight_mutate_power)
+      .def_rw("weight_clamp", &mane::NeatConfig::weight_clamp)
+      .def_rw("bias_mutate_rate", &mane::NeatConfig::bias_mutate_rate)
+      .def_rw("bias_mutate_power", &mane::NeatConfig::bias_mutate_power)
+      .def_rw("bias_clamp", &mane::NeatConfig::bias_clamp)
+      .def_rw("add_node_rate", &mane::NeatConfig::add_node_rate)
+      .def_rw("add_conn_rate", &mane::NeatConfig::add_conn_rate)
+      .def_rw("toggle_conn_rate", &mane::NeatConfig::toggle_conn_rate)
+      .def_rw("crossover_rate", &mane::NeatConfig::crossover_rate)
+      .def_rw("disable_inherited_rate", &mane::NeatConfig::disable_inherited_rate)
+      .def_rw("survival_threshold", &mane::NeatConfig::survival_threshold)
+      .def_rw("species_elitism", &mane::NeatConfig::species_elitism)
+      .def_rw("c1_excess", &mane::NeatConfig::c1_excess)
+      .def_rw("c2_disjoint", &mane::NeatConfig::c2_disjoint)
+      .def_rw("c3_weight", &mane::NeatConfig::c3_weight)
+      .def_rw("compat_threshold", &mane::NeatConfig::compat_threshold)
+      .def_rw("target_species", &mane::NeatConfig::target_species)
+      .def_rw("compat_step", &mane::NeatConfig::compat_step)
+      .def_rw("max_stagnation", &mane::NeatConfig::max_stagnation);
+
+  nb::class_<mane::NeatBatch>(m, "NeatBatch")
+      .def_ro("node_bias", &mane::NeatBatch::node_bias)
+      .def_ro("node_act", &mane::NeatBatch::node_act)
+      .def_ro("node_count", &mane::NeatBatch::node_count)
+      .def_ro("edge_start", &mane::NeatBatch::edge_start)
+      .def_ro("edge_end", &mane::NeatBatch::edge_end)
+      .def_ro("edge_src", &mane::NeatBatch::edge_src)
+      .def_ro("edge_weight", &mane::NeatBatch::edge_weight)
+      .def_ro("popsize", &mane::NeatBatch::popsize)
+      .def_ro("num_inputs", &mane::NeatBatch::num_inputs)
+      .def_ro("num_outputs", &mane::NeatBatch::num_outputs)
+      .def_ro("max_nodes", &mane::NeatBatch::max_nodes)
+      .def_ro("max_conns", &mane::NeatBatch::max_conns);
+
+  nb::class_<mane::NeatState>(m, "NeatState")
+      .def_ro("population", &mane::NeatState::population)
+      .def_ro("best_genome", &mane::NeatState::best_genome)
+      .def_ro("best_fitness", &mane::NeatState::best_fitness)
+      .def_ro("generation", &mane::NeatState::generation)
+      .def_ro("compat_threshold", &mane::NeatState::compat_threshold)
+      .def_prop_ro("num_species", [](const mane::NeatState& s) {
+        return static_cast<int>(s.species.size());
+      })
+      .def_prop_ro("species_sizes", [](const mane::NeatState& s) {
+        std::vector<int> sizes;
+        sizes.reserve(s.species.size());
+        for (const auto& sp : s.species) sizes.push_back(static_cast<int>(sp.member_indices.size()));
+        return sizes;
+      });
+
+  m.def("neat_init", &mane::neat_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("neat_compile_batch", &mane::neat_compile_batch, nb::arg("genomes"), nb::arg("config"));
+  m.def("neat_ask", &mane::neat_ask, nb::arg("state"), nb::arg("config"));
+  m.def("neat_tell", &mane::neat_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("config"));
+  m.def(
+      "neat_compatibility_distance",
+      &mane::neat_compatibility_distance,
+      nb::arg("a"),
+      nb::arg("b"),
+      nb::arg("config"));
+  m.def("neat_forward", &mane::neat_forward, nb::arg("batch"), nb::arg("x"));
+  m.def(
+      "neat_cartpole_rollout",
+      &mane::neat_cartpole_rollout,
+      nb::arg("batch"),
       nb::arg("rng_key"),
       nb::arg("num_episodes") = 4,
       nb::arg("max_steps") = 500);

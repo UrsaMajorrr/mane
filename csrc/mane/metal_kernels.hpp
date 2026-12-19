@@ -550,4 +550,212 @@ inline mx::array fused_cma_cov_update(
   return outputs[0];
 }
 
+// ============================================================================
+// Single-dispatch fused Metal CSR forward pass for variable-topology NEAT DAGs:
+//   Evaluates all (P, B) genome-sample pairs in one GPU launch in O(|E|) time.
+// ============================================================================
+inline mx::array fused_neat_forward(
+    const mx::array& node_bias,
+    const mx::array& node_act,
+    const mx::array& node_count,
+    const mx::array& edge_start,
+    const mx::array& edge_end,
+    const mx::array& edge_src,
+    const mx::array& edge_weight,
+    const mx::array& x,
+    int popsize,
+    int batch_size,
+    int num_inputs,
+    int num_outputs,
+    int max_nodes,
+    int max_conns,
+    bool shared_x) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_neat_forward",
+      {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "x", "meta"},
+      {"out"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]);
+        uint B = uint(meta[1]);
+        uint n_in = uint(meta[2]);
+        uint n_out = uint(meta[3]);
+        uint max_n = uint(meta[4]);
+        uint max_c = uint(meta[5]);
+        int shared = meta[6];
+        if (tid >= P * B) return;
+
+        uint p = tid / B;
+        uint b = tid % B;
+        uint n_total = uint(node_count[p]);
+        uint n_base = p * max_n;
+        uint e_base = p * max_c;
+
+        float act[128];
+        uint x_base = (shared != 0 ? b : tid) * n_in;
+        for (uint i = 0; i < n_in; ++i) {
+          act[i] = x[x_base + i];
+        }
+
+        for (uint n = n_in; n < n_total; ++n) {
+          float sum = node_bias[n_base + n];
+          int e0 = edge_start[n_base + n];
+          int e1 = edge_end[n_base + n];
+          for (int e = e0; e < e1; ++e) {
+            sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+          }
+          int ak = node_act[n_base + n];
+          if (ak == 1) {
+            act[n] = metal::tanh(sum);
+          } else if (ak == 2) {
+            act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
+          } else if (ak == 3) {
+            act[n] = sum > 0.0f ? sum : 0.0f;
+          } else {
+            act[n] = sum;
+          }
+        }
+
+        uint out_start = n_total - n_out;
+        uint out_base = tid * n_out;
+        for (uint o = 0; o < n_out; ++o) {
+          out[out_base + o] = act[out_start + o];
+        }
+      )");
+
+  int total = popsize * batch_size;
+  auto meta = mx::array(
+      {popsize, batch_size, num_inputs, num_outputs, max_nodes, max_conns, shared_x ? 1 : 0},
+      mx::int32);
+  int tg = pick_threadgroup_x(total);
+  return kernel(
+      {node_bias, node_act, node_count, edge_start, edge_end, edge_src, edge_weight, x, meta},
+      {{popsize, batch_size, num_outputs}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// ============================================================================
+// Single-dispatch fused Metal CartPole rollout for variable-topology NEAT DAGs:
+//   Runs all `max_steps` timesteps of sparse topological NEAT forward pass +
+//   CartPole physics in ONE GPU dispatch with instant per-thread early exit.
+// ============================================================================
+inline mx::array fused_neat_cartpole_rollout(
+    const mx::array& node_bias,
+    const mx::array& node_act,
+    const mx::array& node_count,
+    const mx::array& edge_start,
+    const mx::array& edge_end,
+    const mx::array& edge_src,
+    const mx::array& edge_weight,
+    const mx::array& init_obs,
+    int popsize,
+    int num_episodes,
+    int max_nodes,
+    int max_conns,
+    int max_steps) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_neat_cartpole_rollout",
+      {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "init_obs", "meta"},
+      {"ep_returns"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]);
+        uint E = uint(meta[1]);
+        uint max_n = uint(meta[2]);
+        uint max_c = uint(meta[3]);
+        int max_steps = meta[4];
+        if (tid >= P * E) return;
+
+        uint p = tid / E;
+        uint n_total = uint(node_count[p]);
+        uint n_base = p * max_n;
+        uint e_base = p * max_c;
+        uint out_start = n_total - 2;
+
+        uint obs_base = tid * 4;
+        float x = init_obs[obs_base + 0];
+        float x_dot = init_obs[obs_base + 1];
+        float theta = init_obs[obs_base + 2];
+        float theta_dot = init_obs[obs_base + 3];
+        float ret = 0.0f;
+
+        float act[128];
+
+        const float gravity = 9.8f;
+        const float masspole = 0.1f;
+        const float total_mass = 1.1f;
+        const float half_length = 0.5f;
+        const float polemass_length = 0.05f;
+        const float tau = 0.02f;
+        const float x_threshold = 2.4f;
+        const float theta_threshold = 0.20943951023931953f;
+
+        for (int t = 0; t < max_steps; ++t) {
+          act[0] = x;
+          act[1] = x_dot;
+          act[2] = theta;
+          act[3] = theta_dot;
+
+          for (uint n = 4; n < n_total; ++n) {
+            float sum = node_bias[n_base + n];
+            int e0 = edge_start[n_base + n];
+            int e1 = edge_end[n_base + n];
+            for (int e = e0; e < e1; ++e) {
+              sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+            }
+            int ak = node_act[n_base + n];
+            if (ak == 1) {
+              act[n] = metal::tanh(sum);
+            } else if (ak == 2) {
+              act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
+            } else if (ak == 3) {
+              act[n] = sum > 0.0f ? sum : 0.0f;
+            } else {
+              act[n] = sum;
+            }
+          }
+
+          float force = (act[out_start + 1] > act[out_start]) ? 10.0f : -10.0f;
+          float cos_t = metal::cos(theta);
+          float sin_t = metal::sin(theta);
+
+          float temp = (force + polemass_length * theta_dot * theta_dot * sin_t) / total_mass;
+          float theta_acc = (gravity * sin_t - cos_t * temp) /
+                            (half_length * (1.3333333333333333f - masspole * cos_t * cos_t / total_mass));
+          float x_acc = temp - polemass_length * theta_acc * cos_t / total_mass;
+
+          x += tau * x_dot;
+          x_dot += tau * x_acc;
+          theta += tau * theta_dot;
+          theta_dot += tau * theta_acc;
+
+          ret += 1.0f;
+          if (metal::abs(x) > x_threshold || metal::abs(theta) > theta_threshold) {
+            break;
+          }
+        }
+        ep_returns[tid] = ret;
+      )");
+
+  int total = popsize * num_episodes;
+  auto meta = mx::array({popsize, num_episodes, max_nodes, max_conns, max_steps}, mx::int32);
+  int tg = pick_threadgroup_x(total);
+  return kernel(
+      {node_bias, node_act, node_count, edge_start, edge_end, edge_src, edge_weight, init_obs, meta},
+      {{popsize, num_episodes}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
 } // namespace mane::kernels

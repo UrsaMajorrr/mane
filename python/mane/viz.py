@@ -603,12 +603,356 @@ def animate_cartpole_evolution(
         plt.close(fig)
 
 
+def _neat_node_positions(genome: _core.NeatGenome) -> dict[int, tuple[float, float]]:
+    """Compute layered DAG (x, y) coordinates for a NEAT genome."""
+    inputs = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Input])
+    outputs = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Output])
+    hiddens = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Hidden])
+
+    # Longest-path depth from inputs for hidden nodes
+    depth: dict[int, int] = {nid: 0 for nid in inputs}
+    for hid in hiddens:
+        depth[hid] = 1
+
+    enabled = [c for c in genome.connections if c.enabled]
+    for _ in range(len(hiddens) + 2):
+        changed = False
+        for c in enabled:
+            if c.in_node in depth and c.out_node in depth and c.out_node in hiddens:
+                if depth[c.in_node] + 1 > depth[c.out_node]:
+                    depth[c.out_node] = depth[c.in_node] + 1
+                    changed = True
+        if not changed:
+            break
+
+    max_hid_depth = max((depth[h] for h in hiddens), default=0)
+    out_layer = max_hid_depth + 1
+    for oid in outputs:
+        depth[oid] = out_layer
+
+    layers: dict[int, list[int]] = {}
+    for nid, d in depth.items():
+        layers.setdefault(d, []).append(nid)
+
+    pos: dict[int, tuple[float, float]] = {}
+    denom = float(max(1, out_layer))
+    for d, nids in layers.items():
+        nids.sort()
+        x = d / denom
+        k = len(nids)
+        for idx, nid in enumerate(nids):
+            y = 0.5 if k == 1 else (0.12 + 0.76 * (1.0 - idx / float(k - 1)))
+            pos[nid] = (x, y)
+    return pos
+
+
+def animate_neat_evolution(
+    genomes: Sequence[_core.NeatGenome],
+    fitnesses: Sequence[float],
+    output_path: str | Path,
+    *,
+    input_labels: Sequence[str] | None = None,
+    output_labels: Sequence[str] | None = None,
+    title: str = "MANE — NEAT Topology Evolution",
+    fps: int = 8,
+    dpi: int = 120,
+) -> Path:
+    """Animate structural complexification (nodes + weighted connections) alongside fitness."""
+    plt, animation, _, np = _require_viz_deps()
+
+    if not genomes:
+        raise ValueError("genomes must not be empty")
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    violet = "#a78bfa"
+
+    fig, (ax_net, ax_fit) = plt.subplots(
+        1, 2, figsize=(11.5, 5.0), gridspec_kw={"width_ratios": [1.35, 1.0]}, facecolor=bg
+    )
+    fig.subplots_adjust(left=0.05, right=0.97, top=0.86, bottom=0.11, wspace=0.22)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.96)
+
+    fit_arr = np.asarray(fitnesses, dtype=np.float32)
+    total = len(genomes)
+
+    def _draw_frame(idx: int):
+        g = genomes[idx]
+        ax_net.clear()
+        ax_net.set_facecolor(panel_bg)
+        ax_net.set_xlim(-0.14, 1.14)
+        ax_net.set_ylim(-0.04, 1.04)
+        ax_net.axis("off")
+        ax_net.set_title(
+            f"Gen {idx + 1}/{total}  |  hidden={g.num_hidden}  conns={g.num_enabled_connections}",
+            color=fg,
+            fontsize=11,
+            pad=8,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_net.plot([x0, x1], [y0, y1], color="#475569", lw=0.7, ls=":", alpha=0.35, zorder=1)
+                continue
+            color = emerald if c.weight >= 0.0 else coral
+            lw = 0.8 + min(3.2, abs(c.weight) * 0.65)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.2)
+            ax_net.plot([x0, x1], [y0, y1], color=color, lw=lw, alpha=alpha, zorder=2)
+
+        in_idx = 0
+        out_idx = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            if n.type == _core.NeatNodeType.Input:
+                color = cyan
+                lbl = input_labels[in_idx] if input_labels and in_idx < len(input_labels) else f"I{in_idx}"
+                in_idx += 1
+            elif n.type == _core.NeatNodeType.Output:
+                color = gold
+                lbl = output_labels[out_idx] if output_labels and out_idx < len(output_labels) else f"O{out_idx}"
+                out_idx += 1
+            else:
+                color = violet
+                lbl = f"H{n.id}"
+            ax_net.scatter([x], [y], s=320, color=color, edgecolors="#0b1120", linewidths=1.4, zorder=4)
+            ax_net.text(x, y, lbl, color="#0b1120", fontsize=7.5, fontweight="bold", ha="center", va="center", zorder=5)
+
+        ax_fit.clear()
+        ax_fit.set_facecolor(panel_bg)
+        ax_fit.set_title("Best Fitness", color=fg, fontsize=11, pad=8)
+        ax_fit.set_xlabel("Generation", color=muted)
+        ax_fit.set_ylabel("Fitness", color=muted)
+        ax_fit.tick_params(colors=muted, labelsize=9)
+        ax_fit.grid(True, color="#1e293b", lw=0.8)
+        for spine in ax_fit.spines.values():
+            spine.set_color("#334155")
+        ax_fit.set_xlim(0, max(1, total - 1))
+        lo, hi = float(np.min(fit_arr)), float(np.max(fit_arr))
+        pad = max(0.1, 0.08 * (hi - lo))
+        ax_fit.set_ylim(lo - pad, hi + pad)
+        ax_fit.plot(np.arange(idx + 1), fit_arr[: idx + 1], color=gold, lw=2.3)
+        ax_fit.scatter([idx], [fit_arr[idx]], color=gold, s=45, zorder=5)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=range(total), blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def animate_neat_decision_evolution(
+    genomes: Sequence[_core.NeatGenome],
+    fitnesses: Sequence[float],
+    species_counts: Sequence[int],
+    config: _core.NeatConfig,
+    x_data: mx.array,
+    y_data: mx.array,
+    output_path: str | Path,
+    *,
+    xlim: tuple[float, float] = (-1.35, 1.35),
+    ylim: tuple[float, float] = (-1.35, 1.35),
+    input_labels: Sequence[str] = ("x1", "x2"),
+    output_labels: Sequence[str] = ("out",),
+    title: str = "MANE — NEAT Structural & Decision-Boundary Evolution",
+    fps: int = 10,
+    dpi: int = 110,
+    grid_resolution: int = 72,
+    hold_end_frames: int = 12,
+) -> Path:
+    """Render a 3-panel animation: evolving NEAT DAG, live 2D decision boundary, and fitness/complexity."""
+    plt, animation, _, np = _require_viz_deps()
+
+    if not genomes:
+        raise ValueError("genomes must not be empty")
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    violet = "#a78bfa"
+
+    # Pre-evaluate every genome's decision surface in ONE batched Metal dispatch!
+    xs = np.linspace(xlim[0], xlim[1], grid_resolution, dtype=np.float32)
+    ys = np.linspace(ylim[0], ylim[1], grid_resolution, dtype=np.float32)
+    xx, yy = np.meshgrid(xs, ys)
+    grid_mx = mx.array(np.stack([xx.ravel(), yy.ravel()], axis=-1))
+
+    batch = _core.neat_compile_batch(list(genomes), config)
+    preds_all = _core.neat_forward(batch, grid_mx)  # (G, R*R, 1)
+    mx.eval(preds_all, x_data, y_data)
+    preds_np = np.asarray(preds_all[:, :, 0], dtype=np.float32).reshape(
+        len(genomes), grid_resolution, grid_resolution
+    )
+    x_np = np.asarray(x_data, dtype=np.float32)
+    y_np = np.asarray(y_data, dtype=np.float32).reshape(-1)
+    fit_arr = np.asarray(fitnesses, dtype=np.float32)
+    hid_arr = np.asarray([g.num_hidden for g in genomes], dtype=np.int32)
+    conn_arr = np.asarray([g.num_enabled_connections for g in genomes], dtype=np.int32)
+    sp_arr = np.asarray(species_counts, dtype=np.int32)
+
+    total = len(genomes)
+    frame_indices = list(range(total)) + [total - 1] * max(0, hold_end_frames)
+
+    fig, (ax_net, ax_dec, ax_fit) = plt.subplots(
+        1, 3, figsize=(14.8, 4.9), gridspec_kw={"width_ratios": [1.3, 1.05, 1.0]}, facecolor=bg
+    )
+    fig.subplots_adjust(left=0.03, right=0.95, top=0.84, bottom=0.12, wspace=0.22)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.955)
+
+    # Track node birth generation so newly sprouted hidden nodes briefly glow gold
+    first_seen: dict[int, int] = {}
+    for g_idx, g in enumerate(genomes):
+        for n in g.nodes:
+            if n.id not in first_seen:
+                first_seen[n.id] = g_idx
+
+    ax_comp = ax_fit.twinx()
+
+    def _draw_frame(idx: int):
+        g = genomes[idx]
+        # --- Panel 1: Network Topology ---
+        ax_net.clear()
+        ax_net.set_facecolor(panel_bg)
+        ax_net.set_xlim(-0.14, 1.14)
+        ax_net.set_ylim(-0.04, 1.04)
+        ax_net.axis("off")
+        ax_net.set_title(
+            f"Topology — Gen {idx + 1}/{total}  (sp={sp_arr[idx]}, H={g.num_hidden}, E={g.num_enabled_connections})",
+            color=fg,
+            fontsize=10.2,
+            pad=8,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_net.plot([x0, x1], [y0, y1], color="#475569", lw=0.75, ls=":", alpha=0.35, zorder=1)
+                continue
+            color = emerald if c.weight >= 0.0 else coral
+            lw = 0.85 + min(3.4, abs(c.weight) * 0.55)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.18)
+            ax_net.plot([x0, x1], [y0, y1], color=color, lw=lw, alpha=alpha, zorder=2)
+
+        in_idx = 0
+        out_idx = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            is_new = n.type == _core.NeatNodeType.Hidden and (idx - first_seen.get(n.id, 0) <= 2)
+            if n.type == _core.NeatNodeType.Input:
+                color = cyan
+                lbl = input_labels[in_idx] if in_idx < len(input_labels) else f"I{in_idx}"
+                in_idx += 1
+            elif n.type == _core.NeatNodeType.Output:
+                color = gold
+                lbl = output_labels[out_idx] if out_idx < len(output_labels) else f"O{out_idx}"
+                out_idx += 1
+            else:
+                color = violet
+                lbl = f"H{n.id}"
+            if is_new:
+                ax_net.scatter([x], [y], s=560, color=gold, alpha=0.35, zorder=3)
+            ax_net.scatter(
+                [x],
+                [y],
+                s=310,
+                color=color,
+                edgecolors=gold if is_new else "#0b1120",
+                linewidths=2.0 if is_new else 1.3,
+                zorder=4,
+            )
+            ax_net.text(x, y, lbl, color="#0b1120", fontsize=7.5, fontweight="bold", ha="center", va="center", zorder=5)
+
+        # --- Panel 2: Live 2D Decision Surface ---
+        ax_dec.clear()
+        ax_dec.set_facecolor(panel_bg)
+        surf = preds_np[idx]
+        ax_dec.contourf(xx, yy, surf, levels=np.linspace(0.0, 1.0, 21), cmap="coolwarm", alpha=0.82, extend="both")
+        ax_dec.contour(xx, yy, surf, levels=[0.5], colors=["#ffffff"], linewidths=1.8, alpha=0.92)
+
+        cls0 = y_np < 0.5
+        cls1 = ~cls0
+        ax_dec.scatter(x_np[cls0, 0], x_np[cls0, 1], s=26, color=cyan, edgecolors="#0b1120", lw=0.6, zorder=5)
+        ax_dec.scatter(x_np[cls1, 0], x_np[cls1, 1], s=26, color=coral, edgecolors="#0b1120", lw=0.6, zorder=5)
+        ax_dec.set_xlim(*xlim)
+        ax_dec.set_ylim(*ylim)
+        ax_dec.set_aspect("equal", adjustable="box")
+        ax_dec.set_title("Learned Decision Boundary", color=fg, fontsize=10.2, pad=8)
+        ax_dec.set_xlabel(input_labels[0], color=muted, fontsize=9)
+        ax_dec.set_ylabel(input_labels[1], color=muted, fontsize=9)
+        ax_dec.tick_params(colors=muted, labelsize=8)
+        for spine in ax_dec.spines.values():
+            spine.set_color("#334155")
+
+        # --- Panel 3: Fitness & Structural Complexity ---
+        ax_fit.clear()
+        ax_comp.clear()
+        ax_fit.set_facecolor(panel_bg)
+        ax_fit.set_title("Fitness & Complexity", color=fg, fontsize=10.2, pad=8)
+        ax_fit.set_xlabel("Generation", color=muted, fontsize=9)
+        ax_fit.set_ylabel("Best Fitness", color=gold, fontsize=9)
+        ax_fit.tick_params(axis="x", colors=muted, labelsize=8)
+        ax_fit.tick_params(axis="y", colors=gold, labelsize=8)
+        ax_fit.grid(True, color="#1e293b", lw=0.8)
+        for spine in ax_fit.spines.values():
+            spine.set_color("#334155")
+
+        gens = np.arange(idx + 1)
+        ax_fit.set_xlim(0, max(1, total - 1))
+        lo, hi = float(np.min(fit_arr)), float(np.max(fit_arr))
+        pad = max(0.05, 0.08 * (hi - lo))
+        ax_fit.set_ylim(lo - pad, hi + pad)
+        ax_fit.plot(gens, fit_arr[: idx + 1], color=gold, lw=2.3, label="Fitness")
+        ax_fit.scatter([idx], [fit_arr[idx]], color=gold, s=42, zorder=6)
+
+        ax_comp.yaxis.set_label_position("right")
+        ax_comp.yaxis.tick_right()
+        ax_comp.set_ylabel("Active Connections", color=violet, fontsize=9)
+        ax_comp.tick_params(axis="y", colors=violet, labelsize=8)
+        ax_comp.set_ylim(0, max(4, int(np.max(conn_arr)) + 2))
+        ax_comp.step(gens, conn_arr[: idx + 1], where="post", color=violet, lw=1.6, alpha=0.85, ls="--")
+        ax_comp.spines["right"].set_color(violet)
+        ax_comp.spines["top"].set_visible(False)
+        ax_comp.spines["left"].set_visible(False)
+        ax_comp.spines["bottom"].set_visible(False)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
     "animate_cartpole_evolution",
+    "animate_neat_decision_evolution",
+    "animate_neat_evolution",
     "record_2d_optimization",
     "record_cartpole_episode",
 ]
