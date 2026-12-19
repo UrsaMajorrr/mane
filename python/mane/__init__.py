@@ -1,6 +1,6 @@
 """MANE: Minimal MLX-Accelerated NeuroEvolution library with a C++20/Metal core."""
 
-from mane import benchmarks, functional
+from mane import benchmarks, functional, viz
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
 from mane.policy import Policy
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
@@ -21,4 +21,5 @@ __all__ = [
     "rastrigin",
     "rosenbrock",
     "sphere",
+    "viz",
 ]

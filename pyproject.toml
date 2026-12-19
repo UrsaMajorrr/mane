@@ -13,11 +13,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+viz = [
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pillow>=10.0",
+]
 dev = [
     "pytest>=8.0",
     "nanobind>=2.0",
     "scikit-build-core>=0.10",
     "ninja",
+    "matplotlib>=3.8",
+    "numpy>=1.26",
+    "pillow>=10.0",
 ]
 
 [tool.scikit-build]
