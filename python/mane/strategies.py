@@ -243,6 +243,7 @@ class CMAES(Strategy):
         c_m: float = 1.0,
         eig_eps: float = 1e-12,
         antithetic: bool = False,
+        eig_interval: int = 0,
         seed: int = 0,
         init_mean: mx.array | None = None,
     ) -> None:
@@ -258,6 +259,7 @@ class CMAES(Strategy):
             c_m=c_m,
             eig_eps=eig_eps,
             antithetic=antithetic,
+            eig_interval=eig_interval,
         )
         self._state = _core.cma_es_init(self.config, seed=seed, init_mean=init_mean)
 

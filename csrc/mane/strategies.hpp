@@ -158,6 +158,7 @@ struct CMAESConfig {
   float c_m = 1.0f;
   float eig_eps = 1e-12f;
   bool antithetic = false;
+  int eig_interval = 0;  // <= 0 auto lazy eigendecomposition; >= 1 decompose every k gens
 };
 
 struct CMAESState {
@@ -173,6 +174,7 @@ struct CMAESState {
   mx::array best_fitness;  // () float32
   mx::array generation;    // () int32
   mx::array rng_key;       // (2,) uint32
+  int step = 0;            // host-side generation counter for zero-sync lazy eigh
 };
 
 /// Resolve effective CMA-ES population size (handles popsize <= 0 Hansen default).

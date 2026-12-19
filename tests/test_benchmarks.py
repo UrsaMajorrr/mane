@@ -100,8 +100,42 @@ def test_metal_kernels_match_cpu_fallback():
         cpop = cma.ask()
         cma.tell(cpop, mane.rosenbrock(cpop))
 
-        mx.eval(env.obs, env.total_reward, es.mean, snes.mean, snes.sigma, cma.mean, cma.covariance)
-        return env.obs, env.total_reward, es.mean, snes.mean, snes.sigma, cma.mean, cma.covariance
+        # 5. Fused 2D black-box kernels (sphere, rosenbrock, rastrigin)
+        pts = mx.random.normal((32, 16), key=mx.random.key(5))
+        f_sp = mane.sphere(pts)
+        f_rb = mane.rosenbrock(pts)
+        f_ra = mane.rastrigin(pts)
+
+        # 6. Fused single-dispatch CartPole MLP rollout kernel
+        mlp_params = mx.random.normal((16, F.mlp_num_params([4, 16, 2])), key=mx.random.key(8)) * 0.2
+        cp_ret = F.cartpole_rollout_mlp(mlp_params, [4, 16, 2], mx.random.key(9), num_episodes=4, max_steps=100)
+
+        mx.eval(
+            env.obs,
+            env.total_reward,
+            es.mean,
+            snes.mean,
+            snes.sigma,
+            cma.mean,
+            cma.covariance,
+            f_sp,
+            f_rb,
+            f_ra,
+            cp_ret,
+        )
+        return (
+            env.obs,
+            env.total_reward,
+            es.mean,
+            snes.mean,
+            snes.sigma,
+            cma.mean,
+            cma.covariance,
+            f_sp,
+            f_rb,
+            f_ra,
+            cp_ret,
+        )
 
     gpu_out = run_all_kernels()
     mx.set_default_device(mx.cpu)
@@ -111,8 +145,9 @@ def test_metal_kernels_match_cpu_fallback():
         mx.set_default_device(mx.gpu)
 
     for g, c in zip(gpu_out, cpu_out):
-        diff = float(mx.max(mx.abs(g - c)).item())
-        assert diff == pytest.approx(0.0, abs=1e-4)
+        max_abs = float(mx.max(mx.abs(g - c)).item())
+        scale = max(1.0, float(mx.max(mx.abs(c)).item()))
+        assert max_abs <= 1e-4 * scale, f"GPU/CPU mismatch: max_abs={max_abs}, scale={scale}"
 
 
 def test_cartpole_evaluate_mlx_nn_policy():

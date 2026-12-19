@@ -12,6 +12,9 @@ namespace mane {
 
 mx::array sphere_fitness(const mx::array& x) {
   auto xf = mx::astype(x, mx::float32);
+  if (kernels::is_gpu_active() && xf.ndim() == 2 && xf.shape(1) <= 1024) {
+    return kernels::fused_sphere_2d(xf);
+  }
   int axis = static_cast<int>(xf.ndim()) - 1;
   return -mx::sum(mx::square(xf), std::vector<int>{axis}, false);
 }
@@ -21,6 +24,9 @@ mx::array rosenbrock_fitness(const mx::array& x) {
   int ndim = static_cast<int>(xf.ndim());
   if (ndim < 1 || xf.shape(ndim - 1) < 2) {
     throw std::invalid_argument("Rosenbrock requires at least 2 dimensions");
+  }
+  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(1) <= 1024) {
+    return kernels::fused_rosenbrock_2d(xf);
   }
 
   int d = xf.shape(ndim - 1);
@@ -48,6 +54,9 @@ mx::array rastrigin_fitness(const mx::array& x) {
   if (ndim < 1) {
     throw std::invalid_argument("Rastrigin requires at least 1 dimension");
   }
+  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(1) <= 1024) {
+    return kernels::fused_rastrigin_2d(xf);
+  }
   int d = xf.shape(ndim - 1);
   constexpr float kTwoPi = 2.0f * 3.14159265358979323846f;
   auto ten = mx::array(10.0f, mx::float32);
@@ -74,12 +83,8 @@ CartPoleState cartpole_reset(int batch_size, const mx::array& rng_key) {
 
 CartPoleState cartpole_step(const CartPoleState& state, const mx::array& action) {
   auto act_i32 = mx::reshape(mx::astype(action, mx::int32), {state.obs.shape(0)});
-  auto [next_obs, reward, done_out] =
-      kernels::fused_cartpole_step(state.obs, act_i32, state.done);
-
-  auto alive_i32 = mx::astype(mx::logical_not(state.done), mx::int32);
-  auto next_reward = state.total_reward + reward;
-  auto next_steps = state.steps + alive_i32;
+  auto [next_obs, done_out, next_reward, next_steps] = kernels::fused_cartpole_step(
+      state.obs, act_i32, state.done, state.total_reward, state.steps);
   return CartPoleState{next_obs, done_out, next_reward, next_steps};
 }
 
@@ -165,7 +170,15 @@ mx::array cartpole_rollout_mlp(
   int total_envs = popsize * num_episodes;
   auto p = mx::astype(params, mx::float32);
 
-  // Unpack all MLP weights ONCE before the rollout loop (avoiding 500x re-slicing!)
+  // Fast path: single-dispatch fused Metal kernel for 2-layer [4, H, 2] MLPs on GPU!
+  if (kernels::is_gpu_active() && layer_sizes.size() == 3) {
+    auto init_obs = mx::random::uniform(-0.05f, 0.05f, {total_envs, 4}, mx::float32, rng_key);
+    auto returns = kernels::fused_cartpole_rollout_mlp2(
+        p, init_obs, popsize, num_episodes, layer_sizes[1], max_steps);
+    return mx::mean(returns, std::vector<int>{1}, false);
+  }
+
+  // General path (CPU or multi-hidden-layer MLPs): unpack weights once before loop
   std::vector<mx::array> weights;
   std::vector<mx::array> biases;
   size_t num_layers = layer_sizes.size() - 1;

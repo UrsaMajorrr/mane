@@ -25,7 +25,7 @@ inline int pick_threadgroup_x(int n) {
 }
 
 // ============================================================================
-// Fused Adam ascent update kernel for OpenAI-ES:
+// Fused Adam ascent update kernel for OpenAI-ES (zero eval syncs):
 //   m_new = beta1 * m + (1 - beta1) * grad
 //   v_new = beta2 * v + (1 - beta2) * grad * grad
 //   m_hat = m_new / (1 - beta1^t)
@@ -165,18 +165,21 @@ inline std::pair<mx::array, mx::array> fused_snes_update(
 }
 
 // ============================================================================
-// Fused vectorized CartPole physics step kernel:
-//   Executes the entire Barto-Sutton-Anderson CartPole-v1 step for all
-//   parallel environments in a single Metal dispatch (1 thread per env).
+// Fused vectorized CartPole physics step kernel (updates obs, done, reward, steps
+// in a single Metal dispatch):
 //   state: (B, 4) float32 -> [x, x_dot, theta, theta_dot]
 //   action: (B,) int32 -> 0 (left) or 1 (right)
-//   done_in: (B,) bool -> whether env already terminated
-//   Returns: (next_state (B, 4), reward (B,), done_out (B,))
+//   done_in: (B,) bool
+//   reward_in: (B,) float32
+//   steps_in: (B,) int32
+//   Returns: (next_state (B, 4), done_out (B,), reward_out (B,), steps_out (B,))
 // ============================================================================
-inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
+inline std::tuple<mx::array, mx::array, mx::array, mx::array> fused_cartpole_step(
     const mx::array& state,
     const mx::array& action,
-    const mx::array& done_in) {
+    const mx::array& done_in,
+    const mx::array& reward_in,
+    const mx::array& steps_in) {
   constexpr float kGravity = 9.8f;
   constexpr float kMassCart = 1.0f;
   constexpr float kMassPole = 0.1f;
@@ -222,18 +225,19 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
         mx::abs(next_theta) > mx::array(kThetaThreshold, mx::float32));
 
     auto alive = mx::logical_not(done_in);
-    auto reward = mx::astype(alive, mx::float32);
+    auto reward_out = reward_in + mx::astype(alive, mx::float32);
+    auto steps_out = steps_in + mx::astype(alive, mx::int32);
     auto done_out = mx::logical_or(done_in, out_of_bounds);
 
     auto raw_next = mx::stack({next_x, next_x_dot, next_theta, next_theta_dot}, 1);
     auto next_state = mx::where(mx::expand_dims(done_in, 1), state, raw_next);
-    return {next_state, reward, done_out};
+    return {next_state, done_out, reward_out, steps_out};
   }
 
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_cartpole_step",
-      {"state", "action", "done_in"},
-      {"next_state", "reward", "done_out"},
+      "mane_fused_cartpole_step_v2",
+      {"state", "action", "done_in", "reward_in", "steps_in"},
+      {"next_state", "done_out", "reward_out", "steps_out"},
       R"(
         uint b = thread_position_in_grid.x;
         uint batch_size = state_shape[0];
@@ -245,14 +249,14 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
         float theta = state[base + 2];
         float theta_dot = state[base + 3];
 
-        bool already_done = done_in[b];
-        if (already_done) {
+        if (done_in[b]) {
           next_state[base + 0] = x;
           next_state[base + 1] = x_dot;
           next_state[base + 2] = theta;
           next_state[base + 3] = theta_dot;
-          reward[b] = 0.0f;
           done_out[b] = true;
+          reward_out[b] = reward_in[b];
+          steps_out[b] = steps_in[b];
           return;
         }
 
@@ -263,7 +267,7 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
         const float polemass_length = 0.05f;
         const float tau = 0.02f;
         const float x_threshold = 2.4f;
-        const float theta_threshold = 0.20943951023931953f; // 12 deg in rad
+        const float theta_threshold = 0.20943951023931953f;
 
         float force = (action[b] > 0) ? 10.0f : -10.0f;
         float cos_t = metal::cos(theta);
@@ -285,32 +289,209 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
         next_state[base + 1] = nx_dot;
         next_state[base + 2] = ntheta;
         next_state[base + 3] = ntheta_dot;
-        reward[b] = 1.0f;
         done_out[b] = failed;
+        reward_out[b] = reward_in[b] + 1.0f;
+        steps_out[b] = steps_in[b] + 1;
       )");
 
   int batch_size = state.shape(0);
   int tg = pick_threadgroup_x(batch_size);
   auto outputs = kernel(
-      {state, action, done_in},
-      {{batch_size, 4}, {batch_size}, {batch_size}},
-      {mx::float32, mx::float32, mx::bool_},
+      {state, action, done_in, reward_in, steps_in},
+      {{batch_size, 4}, {batch_size}, {batch_size}, {batch_size}},
+      {mx::float32, mx::bool_, mx::float32, mx::int32},
       {batch_size, 1, 1},
       {tg, 1, 1},
       {},
       std::nullopt,
       false,
       mx::default_device());
-  return {outputs[0], outputs[1], outputs[2]};
+  return {outputs[0], outputs[1], outputs[2], outputs[3]};
 }
 
 // ============================================================================
-// Fused CMA-ES symmetric covariance matrix update kernel:
-//   C_out[i, j] = decay * 0.5*(C[i,j] + C[j,i])
-//                 + c1 * p_c[i] * p_c[j]
-//                 + cmu * 0.5*(rank_mu[i,j] + rank_mu[j,i])
-//   Eliminates the temporary N x N outer product and enforces exact symmetry
-//   in a single Metal pass.
+// Single-dispatch fused Metal CartPole + 2-layer tanh MLP rollout kernel:
+//   Runs ALL `max_steps` timesteps of BOTH the [4, H, 2] MLP forward pass
+//   and CartPole physics entirely in GPU registers in ONE kernel launch.
+//   Zero intermediate global memory writes, zero chunk syncs, instant per-thread
+//   early exit on pole failure.
+// ============================================================================
+inline mx::array fused_cartpole_rollout_mlp2(
+    const mx::array& params,
+    const mx::array& init_obs,
+    int popsize,
+    int num_episodes,
+    int hidden_dim,
+    int max_steps) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_cartpole_rollout_mlp2",
+      {"params", "init_obs", "meta"},
+      {"ep_returns"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint popsize = uint(meta[0]);
+        uint num_ep = uint(meta[1]);
+        uint H = uint(meta[2]);
+        int max_steps = meta[3];
+        uint total = popsize * num_ep;
+        if (tid >= total) return;
+
+        uint p = tid / num_ep;
+        uint stride = 7 * H + 2;
+        device const float* w1 = params + p * stride;
+        device const float* b1 = w1 + 4 * H;
+        device const float* w2 = b1 + H;
+        device const float* b2 = w2 + 2 * H;
+
+        uint obs_base = tid * 4;
+        float x = init_obs[obs_base + 0];
+        float x_dot = init_obs[obs_base + 1];
+        float theta = init_obs[obs_base + 2];
+        float theta_dot = init_obs[obs_base + 3];
+
+        float b2_0 = b2[0];
+        float b2_1 = b2[1];
+        float ret = 0.0f;
+
+        const float gravity = 9.8f;
+        const float masspole = 0.1f;
+        const float total_mass = 1.1f;
+        const float half_length = 0.5f;
+        const float polemass_length = 0.05f;
+        const float tau = 0.02f;
+        const float x_threshold = 2.4f;
+        const float theta_threshold = 0.20943951023931953f;
+
+        for (int t = 0; t < max_steps; ++t) {
+          float logit0 = b2_0;
+          float logit1 = b2_1;
+          for (uint j = 0; j < H; ++j) {
+            float pre = b1[j]
+                      + x * w1[j]
+                      + x_dot * w1[H + j]
+                      + theta * w1[2 * H + j]
+                      + theta_dot * w1[3 * H + j];
+            float act = metal::tanh(pre);
+            logit0 += act * w2[2 * j];
+            logit1 += act * w2[2 * j + 1];
+          }
+
+          float force = (logit1 > logit0) ? 10.0f : -10.0f;
+          float cos_t = metal::cos(theta);
+          float sin_t = metal::sin(theta);
+
+          float temp = (force + polemass_length * theta_dot * theta_dot * sin_t) / total_mass;
+          float theta_acc = (gravity * sin_t - cos_t * temp) /
+                            (half_length * (1.3333333333333333f - masspole * cos_t * cos_t / total_mass));
+          float x_acc = temp - polemass_length * theta_acc * cos_t / total_mass;
+
+          x += tau * x_dot;
+          x_dot += tau * x_acc;
+          theta += tau * theta_dot;
+          theta_dot += tau * theta_acc;
+
+          ret += 1.0f;
+          if (metal::abs(x) > x_threshold || metal::abs(theta) > theta_threshold) {
+            break;
+          }
+        }
+        ep_returns[tid] = ret;
+      )");
+
+  int total = popsize * num_episodes;
+  auto meta = mx::array({popsize, num_episodes, hidden_dim, max_steps}, mx::int32);
+  int tg = pick_threadgroup_x(total);
+  auto outputs = kernel(
+      {params, init_obs, meta},
+      {{popsize, num_episodes}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device());
+  return outputs[0];
+}
+
+// ============================================================================
+// Single-dispatch fused Metal kernels for 2D (popsize, num_dims) black-box suites
+// ============================================================================
+inline mx::array fused_sphere_2d(const mx::array& x) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_sphere_2d",
+      {"x"},
+      {"out"},
+      R"(
+        uint p = thread_position_in_grid.x;
+        uint pop = x_shape[0];
+        uint d = x_shape[1];
+        if (p >= pop) return;
+        device const float* row = x + p * d;
+        float acc = 0.0f;
+        for (uint i = 0; i < d; ++i) {
+          float v = row[i];
+          acc += v * v;
+        }
+        out[p] = -acc;
+      )");
+  int pop = x.shape(0);
+  int tg = pick_threadgroup_x(pop);
+  return kernel({x}, {{pop}}, {mx::float32}, {pop, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, mx::default_device())[0];
+}
+
+inline mx::array fused_rosenbrock_2d(const mx::array& x) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_rosenbrock_2d",
+      {"x"},
+      {"out"},
+      R"(
+        uint p = thread_position_in_grid.x;
+        uint pop = x_shape[0];
+        uint d = x_shape[1];
+        if (p >= pop) return;
+        device const float* row = x + p * d;
+        float acc = 0.0f;
+        for (uint i = 0; i + 1 < d; ++i) {
+          float xi = row[i];
+          float xnext = row[i + 1];
+          float a = xnext - xi * xi;
+          float b = 1.0f - xi;
+          acc += 100.0f * a * a + b * b;
+        }
+        out[p] = -acc;
+      )");
+  int pop = x.shape(0);
+  int tg = pick_threadgroup_x(pop);
+  return kernel({x}, {{pop}}, {mx::float32}, {pop, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, mx::default_device())[0];
+}
+
+inline mx::array fused_rastrigin_2d(const mx::array& x) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_rastrigin_2d",
+      {"x"},
+      {"out"},
+      R"(
+        uint p = thread_position_in_grid.x;
+        uint pop = x_shape[0];
+        uint d = x_shape[1];
+        if (p >= pop) return;
+        device const float* row = x + p * d;
+        const float two_pi = 6.28318530717958647692f;
+        float acc = 10.0f * float(d);
+        for (uint i = 0; i < d; ++i) {
+          float v = row[i];
+          acc += v * v - 10.0f * metal::cos(two_pi * v);
+        }
+        out[p] = -acc;
+      )");
+  int pop = x.shape(0);
+  int tg = pick_threadgroup_x(pop);
+  return kernel({x}, {{pop}}, {mx::float32}, {pop, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, mx::default_device())[0];
+}
+
+// ============================================================================
+// Fused CMA-ES symmetric covariance matrix update kernel
 // ============================================================================
 inline mx::array fused_cma_cov_update(
     const mx::array& C,

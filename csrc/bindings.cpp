@@ -229,7 +229,7 @@ NB_MODULE(_core, m) {
   // --------------------------------------------------------------------------
   nb::class_<mane::CMAESConfig>(m, "CMAESConfig")
       .def(
-          nb::init<int, int, float, float, float, float, float, float, bool>(),
+          nb::init<int, int, float, float, float, float, float, float, bool, int>(),
           nb::arg("num_dims"),
           nb::arg("popsize") = 0,
           nb::arg("sigma_init") = 0.5f,
@@ -238,7 +238,8 @@ NB_MODULE(_core, m) {
           nb::arg("elite_ratio") = 0.5f,
           nb::arg("c_m") = 1.0f,
           nb::arg("eig_eps") = 1e-12f,
-          nb::arg("antithetic") = false)
+          nb::arg("antithetic") = false,
+          nb::arg("eig_interval") = 0)
       .def_rw("num_dims", &mane::CMAESConfig::num_dims)
       .def_rw("popsize", &mane::CMAESConfig::popsize)
       .def_rw("sigma_init", &mane::CMAESConfig::sigma_init)
@@ -247,7 +248,8 @@ NB_MODULE(_core, m) {
       .def_rw("elite_ratio", &mane::CMAESConfig::elite_ratio)
       .def_rw("c_m", &mane::CMAESConfig::c_m)
       .def_rw("eig_eps", &mane::CMAESConfig::eig_eps)
-      .def_rw("antithetic", &mane::CMAESConfig::antithetic);
+      .def_rw("antithetic", &mane::CMAESConfig::antithetic)
+      .def_rw("eig_interval", &mane::CMAESConfig::eig_interval);
 
   nb::class_<mane::CMAESState>(m, "CMAESState")
       .def_ro("mean", &mane::CMAESState::mean)

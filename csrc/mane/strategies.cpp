@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+#include <unordered_map>
 #include <vector>
 
 namespace mane {
@@ -73,19 +75,21 @@ mx::array centered_rank_shaping(const mx::array& fitness) {
          mx::array(0.5f, mx::float32);
 }
 
-mx::array snes_utility_shaping(const mx::array& fitness) {
-  auto f = mx::reshape(mx::astype(fitness, mx::float32), {-1});
-  int n = f.shape(0);
-  if (n <= 1) {
-    return mx::zeros({n}, mx::float32);
-  }
+namespace {
 
-  // Precompute canonical SNES utility curve for sorted ascending indices k = 0..n-1
+const mx::array& cached_snes_utility_table(int n) {
+  static std::mutex mu;
+  static std::unordered_map<int, mx::array> cache;
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = cache.find(n);
+  if (it != cache.end()) {
+    return it->second;
+  }
   std::vector<float> util(static_cast<size_t>(n), 0.0f);
   float log_half_plus_one = std::log(static_cast<float>(n) * 0.5f + 1.0f);
   float sum_u = 0.0f;
   for (int k = 0; k < n; ++k) {
-    int rank_from_best = n - k;  // 1 for best (k = n - 1), n for worst (k = 0)
+    int rank_from_best = n - k;
     float v = std::max(0.0f, log_half_plus_one - std::log(static_cast<float>(rank_from_best)));
     util[static_cast<size_t>(k)] = v;
     sum_u += v;
@@ -96,8 +100,50 @@ mx::array snes_utility_shaping(const mx::array& fitness) {
       v = (v / sum_u) - inv_n;
     }
   }
+  auto arr = mx::array(util.data(), {n}, mx::float32);
+  auto [inserted, _] = cache.emplace(n, std::move(arr));
+  return inserted->second;
+}
 
-  auto util_table = mx::array(util.data(), {n}, mx::float32);
+struct CMAWeightsEntry {
+  mx::array weights;
+  double mu_eff;
+};
+
+const CMAWeightsEntry& cached_cma_weights(int mu_count) {
+  static std::mutex mtx;
+  static std::unordered_map<int, CMAWeightsEntry> cache;
+  std::lock_guard<std::mutex> lock(mtx);
+  auto it = cache.find(mu_count);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  std::vector<float> w_vec(static_cast<size_t>(mu_count), 0.0f);
+  double sum_w = 0.0;
+  for (int i = 0; i < mu_count; ++i) {
+    double raw = std::log(static_cast<double>(mu_count) + 0.5) - std::log(static_cast<double>(i + 1));
+    w_vec[static_cast<size_t>(i)] = static_cast<float>(raw);
+    sum_w += raw;
+  }
+  double sum_w2 = 0.0;
+  for (float& w : w_vec) {
+    w = static_cast<float>(static_cast<double>(w) / sum_w);
+    sum_w2 += static_cast<double>(w) * static_cast<double>(w);
+  }
+  auto arr = mx::array(w_vec.data(), {mu_count}, mx::float32);
+  auto [inserted, _] = cache.emplace(mu_count, CMAWeightsEntry{std::move(arr), 1.0 / sum_w2});
+  return inserted->second;
+}
+
+} // namespace
+
+mx::array snes_utility_shaping(const mx::array& fitness) {
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {-1});
+  int n = f.shape(0);
+  if (n <= 1) {
+    return mx::zeros({n}, mx::float32);
+  }
+  const auto& util_table = cached_snes_utility_table(n);
   auto ranks = mx::argsort(mx::argsort(f));
   return mx::take(util_table, ranks);
 }
@@ -402,7 +448,8 @@ CMAESState cma_es_init(
       mean,
       mx::array(-std::numeric_limits<float>::infinity(), mx::float32),
       mx::array(0, mx::int32),
-      mx::random::key(seed)};
+      mx::random::key(seed),
+      0};
 }
 
 std::pair<mx::array, CMAESState> cma_es_ask(
@@ -438,24 +485,14 @@ CMAESState cma_es_tell(
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
 
-  // Number of parents mu and log-recombination weights (Hansen 2016)
+  // Number of parents mu and cached log-recombination weights (Hansen 2016)
   int mu = std::max(
       1,
       std::min(popsize, static_cast<int>(std::floor(config.elite_ratio * popsize))));
 
-  std::vector<float> w_vec(static_cast<size_t>(mu), 0.0f);
-  double sum_w = 0.0;
-  for (int i = 0; i < mu; ++i) {
-    double raw = std::log(static_cast<double>(mu) + 0.5) - std::log(static_cast<double>(i + 1));
-    w_vec[static_cast<size_t>(i)] = static_cast<float>(raw);
-    sum_w += raw;
-  }
-  double sum_w2 = 0.0;
-  for (float& w : w_vec) {
-    w = static_cast<float>(static_cast<double>(w) / sum_w);
-    sum_w2 += static_cast<double>(w) * static_cast<double>(w);
-  }
-  double mu_eff = 1.0 / sum_w2;
+  const auto& w_entry = cached_cma_weights(mu);
+  const auto& weights = w_entry.weights;
+  double mu_eff = w_entry.mu_eff;
 
   // Hansen 2016 strategy constants
   double c_sigma = (mu_eff + 2.0) / (nd + mu_eff + 5.0);
@@ -468,8 +505,6 @@ CMAESState cma_es_tell(
   double c_mu = std::min(
       1.0 - c_1,
       2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nd + 2.0) * (nd + 2.0) + mu_eff));
-
-  auto weights = mx::array(w_vec.data(), {mu}, mx::float32);
 
   // Select top-mu elites (descending fitness)
   auto sorted_desc = mx::argsort(-f);
@@ -534,11 +569,24 @@ CMAESState cma_es_tell(
       static_cast<float>(c_1),
       static_cast<float>(c_mu));
 
-  // Symmetric eigendecomposition via Accelerate LAPACK on unified-memory CPU stream
-  auto [eigvals, next_B] = mx::linalg::eigh(next_C, "L", mx::Device::cpu);
-  auto next_D = mx::sqrt(mx::maximum(eigvals, mx::array(config.eig_eps, mx::float32)));
-  auto inv_D = mx::array(1.0f, mx::float32) / next_D;
-  auto next_invsqrtC = mx::matmul(next_B * inv_D, mx::transpose(next_B));
+  // Lazy eigendecomposition: only run Accelerate LAPACK eigh every eig_interval gens
+  int next_step = state.step + 1;
+  int interval = config.eig_interval;
+  if (interval <= 0) {
+    interval = std::max(1, static_cast<int>(std::floor(0.5 / ((c_1 + c_mu) * nd))));
+  }
+
+  mx::array next_B = state.B;
+  mx::array next_D = state.D;
+  mx::array next_invsqrtC = state.invsqrtC;
+  if (next_step % interval == 0) {
+    auto [eigvals, B_new] = mx::linalg::eigh(next_C, "L", mx::Device::cpu);
+    auto D_new = mx::sqrt(mx::maximum(eigvals, mx::array(config.eig_eps, mx::float32)));
+    auto inv_D = mx::array(1.0f, mx::float32) / D_new;
+    next_B = std::move(B_new);
+    next_D = std::move(D_new);
+    next_invsqrtC = mx::matmul(next_B * inv_D, mx::transpose(next_B));
+  }
 
   return CMAESState{
       next_mean,
@@ -552,7 +600,8 @@ CMAESState cma_es_tell(
       best_params,
       best_fitness,
       next_gen,
-      state.rng_key};
+      state.rng_key,
+      next_step};
 }
 
 } // namespace mane
