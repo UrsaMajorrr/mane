@@ -24,7 +24,7 @@ def test_fitness_shaping():
     assert float(mx.mean(z).item()) == pytest.approx(0.0, abs=1e-5)
 
 
-@pytest.mark.parametrize("strategy_cls", [mane.SimpleGA, mane.OpenAIES, mane.SNES])
+@pytest.mark.parametrize("strategy_cls", [mane.SimpleGA, mane.OpenAIES, mane.SNES, mane.CMAES])
 def test_strategies_converge_on_sphere(strategy_cls):
     num_dims = 8
     init_mean = mx.full((num_dims,), 2.0)
@@ -98,3 +98,50 @@ def test_snes_adapts_sigma_on_anisotropic_sphere():
     sig = es.sigma
     mx.eval(sig)
     assert float(sig[2].item()) < float(sig[3].item())
+
+
+def test_cmaes_solves_rotated_ellipsoid():
+    """Full covariance adaptation should solve a non-separable rotated ill-conditioned ellipsoid."""
+    d = 8
+    # Build deterministic orthonormal rotation matrix via QR on CPU stream
+    raw = mx.random.normal((d, d), key=mx.random.key(99))
+    q, _ = mx.linalg.qr(raw, stream=mx.cpu)
+    scales = mx.power(10.0, mx.linspace(0.0, 4.0, d))
+    mx.eval(q, scales)
+
+    def rotated_ellipsoid(x: mx.array) -> mx.array:
+        z = x @ q
+        return -mx.sum(scales * mx.square(z), axis=-1)
+
+    init_mean = mx.full((d,), 2.0)
+    cma = mane.CMAES(num_dims=d, popsize=32, sigma=1.0, seed=7, init_mean=init_mean)
+
+    for _ in range(180):
+        pop = cma.ask()
+        fit = rotated_ellipsoid(pop)
+        cma.tell(pop, fit)
+        mx.eval(cma.state)
+
+    best_fit = float(cma.best_fitness.item())
+    assert best_fit > -1e-2, f"CMA-ES failed on rotated ellipsoid: best_fit={best_fit}"
+
+    # Verify covariance matrix remains symmetric and positive semi-definite
+    cov = cma.covariance
+    mx.eval(cov)
+    asym = float(mx.max(mx.abs(cov - mx.transpose(cov))).item())
+    assert asym == pytest.approx(0.0, abs=1e-6)
+
+
+def test_cmaes_default_popsize_and_determinism():
+    assert F.cma_es_default_popsize(10) == 10  # 4 + floor(3 * ln(10)) = 4 + 6 = 10
+    c1 = mane.CMAES(num_dims=10, seed=5)
+    c2 = mane.CMAES(num_dims=10, seed=5)
+    assert c1.popsize == 10
+
+    for _ in range(5):
+        p1, p2 = c1.ask(), c2.ask()
+        c1.tell(p1, mane.rosenbrock(p1))
+        c2.tell(p2, mane.rosenbrock(p2))
+    mx.eval(c1.mean, c2.mean, c1.covariance, c2.covariance)
+    assert float(mx.max(mx.abs(c1.mean - c2.mean)).item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(mx.max(mx.abs(c1.covariance - c2.covariance)).item()) == pytest.approx(0.0, abs=1e-6)

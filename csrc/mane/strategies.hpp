@@ -144,4 +144,53 @@ SNESState snes_tell(
     const mx::array& fitness,
     const SNESConfig& config);
 
+// ============================================================================
+// 4. CMA-ES (Canonical (mu/mu_w, lambda)-CMA-ES, Hansen 2016)
+// ============================================================================
+
+struct CMAESConfig {
+  int num_dims = 0;
+  int popsize = 0;  // <= 0 auto-computes Hansen default: 4 + floor(3 * ln(num_dims))
+  float sigma_init = 0.5f;
+  float sigma_min = 1e-6f;
+  float sigma_max = 1e6f;
+  float elite_ratio = 0.5f;
+  float c_m = 1.0f;
+  float eig_eps = 1e-12f;
+  bool antithetic = false;
+};
+
+struct CMAESState {
+  mx::array mean;          // (num_dims,) float32
+  mx::array sigma;         // () float32
+  mx::array p_sigma;       // (num_dims,) float32
+  mx::array p_c;           // (num_dims,) float32
+  mx::array C;             // (num_dims, num_dims) float32
+  mx::array B;             // (num_dims, num_dims) float32
+  mx::array D;             // (num_dims,) float32
+  mx::array invsqrtC;      // (num_dims, num_dims) float32
+  mx::array best_params;   // (num_dims,) float32
+  mx::array best_fitness;  // () float32
+  mx::array generation;    // () int32
+  mx::array rng_key;       // (2,) uint32
+};
+
+/// Resolve effective CMA-ES population size (handles popsize <= 0 Hansen default).
+int cma_es_default_popsize(int num_dims);
+
+CMAESState cma_es_init(
+    const CMAESConfig& config,
+    uint64_t seed = 0,
+    const std::optional<mx::array>& init_mean = std::nullopt);
+
+std::pair<mx::array, CMAESState> cma_es_ask(
+    const CMAESState& state,
+    const CMAESConfig& config);
+
+CMAESState cma_es_tell(
+    const CMAESState& state,
+    const mx::array& solutions,
+    const mx::array& fitness,
+    const CMAESConfig& config);
+
 } // namespace mane

@@ -38,6 +38,13 @@ def run_benchmark(name: str, fn, num_dims: int = 32, popsize: int = 256, generat
             seed=0,
             init_mean=init_mean,
         ),
+        "CMAES": mane.CMAES(
+            num_dims=num_dims,
+            popsize=popsize,
+            sigma=0.5,
+            seed=0,
+            init_mean=init_mean,
+        ),
     }
 
     for label, es in strategies.items():

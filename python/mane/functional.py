@@ -2,6 +2,8 @@
 
 from mane._core import (
     CartPoleState,
+    CMAESConfig,
+    CMAESState,
     OpenAIESConfig,
     OpenAIESState,
     SimpleGAConfig,
@@ -13,6 +15,10 @@ from mane._core import (
     cartpole_rollout_mlp,
     cartpole_step,
     centered_rank_shaping,
+    cma_es_ask,
+    cma_es_default_popsize,
+    cma_es_init,
+    cma_es_tell,
     mlp_num_params,
     openai_es_ask,
     openai_es_init,
@@ -32,6 +38,8 @@ from mane._core import (
 
 __all__ = [
     "CartPoleState",
+    "CMAESConfig",
+    "CMAESState",
     "OpenAIESConfig",
     "OpenAIESState",
     "SimpleGAConfig",
@@ -43,6 +51,10 @@ __all__ = [
     "cartpole_rollout_mlp",
     "cartpole_step",
     "centered_rank_shaping",
+    "cma_es_ask",
+    "cma_es_default_popsize",
+    "cma_es_init",
+    "cma_es_tell",
     "mlp_num_params",
     "openai_es_ask",
     "openai_es_init",

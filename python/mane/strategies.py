@@ -7,7 +7,6 @@ Every heavy operation delegates directly to the C++20/Metal functional core in
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any
 
 import mlx.core as mx
 
@@ -215,6 +214,75 @@ class SNES(Strategy):
     @property
     def sigma(self) -> mx.array:
         return mx.exp(self._state.log_sigma)
+
+    @property
+    def best_params(self) -> mx.array:
+        return self._state.best_params
+
+    @property
+    def best_fitness(self) -> mx.array:
+        return self._state.best_fitness
+
+    @property
+    def generation(self) -> mx.array:
+        return self._state.generation
+
+
+class CMAES(Strategy):
+    """Canonical (mu/mu_w, lambda)-CMA-ES with full covariance matrix adaptation."""
+
+    def __init__(
+        self,
+        num_dims: int,
+        popsize: int = 0,
+        *,
+        sigma: float = 0.5,
+        sigma_min: float = 1e-6,
+        sigma_max: float = 1e6,
+        elite_ratio: float = 0.5,
+        c_m: float = 1.0,
+        eig_eps: float = 1e-12,
+        antithetic: bool = False,
+        seed: int = 0,
+        init_mean: mx.array | None = None,
+    ) -> None:
+        effective_pop = popsize if popsize > 0 else _core.cma_es_default_popsize(num_dims)
+        self.popsize = effective_pop
+        self.config = _core.CMAESConfig(
+            num_dims=num_dims,
+            popsize=effective_pop,
+            sigma_init=sigma,
+            sigma_min=sigma_min,
+            sigma_max=sigma_max,
+            elite_ratio=elite_ratio,
+            c_m=c_m,
+            eig_eps=eig_eps,
+            antithetic=antithetic,
+        )
+        self._state = _core.cma_es_init(self.config, seed=seed, init_mean=init_mean)
+
+    def ask(self) -> mx.array:
+        solutions, self._state = _core.cma_es_ask(self._state, self.config)
+        return solutions
+
+    def tell(self, solutions: mx.array, fitness: mx.array) -> None:
+        self._state = _core.cma_es_tell(self._state, solutions, fitness, self.config)
+
+    @property
+    def state(self) -> dict[str, mx.array]:
+        return self._state.as_dict()
+
+    @property
+    def mean(self) -> mx.array:
+        return self._state.mean
+
+    @property
+    def sigma(self) -> mx.array:
+        return self._state.sigma
+
+    @property
+    def covariance(self) -> mx.array:
+        return self._state.C
 
     @property
     def best_params(self) -> mx.array:

@@ -95,8 +95,13 @@ def test_metal_kernels_match_cpu_fallback():
         spop = snes.ask()
         snes.tell(spop, mane.sphere(spop))
 
-        mx.eval(env.obs, env.total_reward, es.mean, snes.mean, snes.sigma)
-        return env.obs, env.total_reward, es.mean, snes.mean, snes.sigma
+        # 4. CMA-ES fused covariance update kernel
+        cma = mane.CMAES(num_dims=8, popsize=16, sigma=0.5, seed=3)
+        cpop = cma.ask()
+        cma.tell(cpop, mane.rosenbrock(cpop))
+
+        mx.eval(env.obs, env.total_reward, es.mean, snes.mean, snes.sigma, cma.mean, cma.covariance)
+        return env.obs, env.total_reward, es.mean, snes.mean, snes.sigma, cma.mean, cma.covariance
 
     gpu_out = run_all_kernels()
     mx.set_default_device(mx.cpu)

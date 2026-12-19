@@ -2,9 +2,9 @@
 
 A minimal, high-performance neuroevolution library for Apple Silicon built with the same two-layer architecture as PyTorch and MLX:
 
-- **C++20 + JIT Metal Functional Core (`csrc/mane/`)**: Pure functional `init` / `ask` / `tell` strategies (`SimpleGA`, `OpenAIES`, `SNES`), fused Metal kernels (`mlx::core::fast::metal_kernel` with transparent CPU fallback), black-box optimization suite (Sphere, Rosenbrock, Rastrigin), and a vectorized CartPole environment with a zero-Python-loop C++ MLP rollout engine.
+- **C++20 + JIT Metal Functional Core (`csrc/mane/`)**: Pure functional `init` / `ask` / `tell` strategies (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`), fused Metal kernels (`mlx::core::fast::metal_kernel` with transparent CPU fallback), black-box optimization suite (Sphere, Rosenbrock, Rastrigin), and a vectorized CartPole environment with a zero-Python-loop C++ MLP rollout engine.
 - **Zero-Copy Python Bindings (`csrc/bindings.cpp`)**: Built with `nanobind` sharing MLX's `NB_DOMAIN mlx` so `mlx::core::array` passes between Python and C++ with zero copies and full lazy-graph preservation.
-- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`) exposing `.ask()`, `.tell(solutions, fitness)`, and `.state`, plus `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes.
+- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`) exposing `.ask()`, `.tell(solutions, fitness)`, and `.state`, plus `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes.
 
 ## Quickstart
 

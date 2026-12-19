@@ -225,6 +225,85 @@ NB_MODULE(_core, m) {
       nb::arg("config"));
 
   // --------------------------------------------------------------------------
+  // CMA-ES
+  // --------------------------------------------------------------------------
+  nb::class_<mane::CMAESConfig>(m, "CMAESConfig")
+      .def(
+          nb::init<int, int, float, float, float, float, float, float, bool>(),
+          nb::arg("num_dims"),
+          nb::arg("popsize") = 0,
+          nb::arg("sigma_init") = 0.5f,
+          nb::arg("sigma_min") = 1e-6f,
+          nb::arg("sigma_max") = 1e6f,
+          nb::arg("elite_ratio") = 0.5f,
+          nb::arg("c_m") = 1.0f,
+          nb::arg("eig_eps") = 1e-12f,
+          nb::arg("antithetic") = false)
+      .def_rw("num_dims", &mane::CMAESConfig::num_dims)
+      .def_rw("popsize", &mane::CMAESConfig::popsize)
+      .def_rw("sigma_init", &mane::CMAESConfig::sigma_init)
+      .def_rw("sigma_min", &mane::CMAESConfig::sigma_min)
+      .def_rw("sigma_max", &mane::CMAESConfig::sigma_max)
+      .def_rw("elite_ratio", &mane::CMAESConfig::elite_ratio)
+      .def_rw("c_m", &mane::CMAESConfig::c_m)
+      .def_rw("eig_eps", &mane::CMAESConfig::eig_eps)
+      .def_rw("antithetic", &mane::CMAESConfig::antithetic);
+
+  nb::class_<mane::CMAESState>(m, "CMAESState")
+      .def_ro("mean", &mane::CMAESState::mean)
+      .def_ro("sigma", &mane::CMAESState::sigma)
+      .def_ro("p_sigma", &mane::CMAESState::p_sigma)
+      .def_ro("p_c", &mane::CMAESState::p_c)
+      .def_ro("C", &mane::CMAESState::C)
+      .def_ro("B", &mane::CMAESState::B)
+      .def_ro("D", &mane::CMAESState::D)
+      .def_ro("invsqrtC", &mane::CMAESState::invsqrtC)
+      .def_ro("best_params", &mane::CMAESState::best_params)
+      .def_ro("best_fitness", &mane::CMAESState::best_fitness)
+      .def_ro("generation", &mane::CMAESState::generation)
+      .def_ro("rng_key", &mane::CMAESState::rng_key)
+      .def("as_dict", [](const mane::CMAESState& s) {
+        nb::dict d;
+        d["mean"] = s.mean;
+        d["sigma"] = s.sigma;
+        d["p_sigma"] = s.p_sigma;
+        d["p_c"] = s.p_c;
+        d["C"] = s.C;
+        d["B"] = s.B;
+        d["D"] = s.D;
+        d["invsqrtC"] = s.invsqrtC;
+        d["best_params"] = s.best_params;
+        d["best_fitness"] = s.best_fitness;
+        d["generation"] = s.generation;
+        d["rng_key"] = s.rng_key;
+        return d;
+      });
+
+  m.def(
+      "cma_es_default_popsize",
+      &mane::cma_es_default_popsize,
+      nb::arg("num_dims"),
+      "Hansen default population size: 4 + floor(3 * ln(num_dims)).");
+  m.def(
+      "cma_es_init",
+      &mane::cma_es_init,
+      nb::arg("config"),
+      nb::arg("seed") = 0,
+      nb::arg("init_mean") = nb::none());
+  m.def(
+      "cma_es_ask",
+      &mane::cma_es_ask,
+      nb::arg("state"),
+      nb::arg("config"));
+  m.def(
+      "cma_es_tell",
+      &mane::cma_es_tell,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
   // Benchmarks & Vectorized CartPole
   // --------------------------------------------------------------------------
   m.def("sphere_fitness", &mane::sphere_fitness, nb::arg("x"));

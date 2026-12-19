@@ -354,4 +354,205 @@ SNESState snes_tell(
       state.rng_key};
 }
 
+// ============================================================================
+// 4. CMA-ES (Canonical (mu/mu_w, lambda)-CMA-ES, Hansen 2016)
+// ============================================================================
+
+int cma_es_default_popsize(int num_dims) {
+  if (num_dims <= 0) {
+    throw std::invalid_argument("CMAES: num_dims must be > 0");
+  }
+  return 4 + static_cast<int>(std::floor(3.0 * std::log(static_cast<double>(num_dims))));
+}
+
+namespace {
+
+int resolve_cma_popsize(const CMAESConfig& config) {
+  if (config.num_dims <= 0) {
+    throw std::invalid_argument("CMAES: num_dims must be > 0");
+  }
+  return (config.popsize > 0) ? config.popsize : cma_es_default_popsize(config.num_dims);
+}
+
+} // namespace
+
+CMAESState cma_es_init(
+    const CMAESConfig& config,
+    uint64_t seed,
+    const std::optional<mx::array>& init_mean) {
+  int popsize = resolve_cma_popsize(config);
+  validate_dims_pop(config.num_dims, popsize, "CMAES");
+  if (config.sigma_init <= 0.0f) {
+    throw std::invalid_argument("CMAES: sigma_init must be > 0");
+  }
+
+  int n = config.num_dims;
+  auto mean = resolve_init_mean(n, init_mean);
+  auto eye = mx::eye(n, mx::float32);
+
+  return CMAESState{
+      mean,
+      mx::array(config.sigma_init, mx::float32),
+      mx::zeros({n}, mx::float32),
+      mx::zeros({n}, mx::float32),
+      eye,
+      eye,
+      mx::ones({n}, mx::float32),
+      eye,
+      mean,
+      mx::array(-std::numeric_limits<float>::infinity(), mx::float32),
+      mx::array(0, mx::int32),
+      mx::random::key(seed)};
+}
+
+std::pair<mx::array, CMAESState> cma_es_ask(
+    const CMAESState& state,
+    const CMAESConfig& config) {
+  int popsize = resolve_cma_popsize(config);
+  int n = config.num_dims;
+
+  auto [next_key, noise_key] = mx::random::split(state.rng_key);
+  mx::array z = config.antithetic
+                    ? sample_antithetic_noise(popsize, n, noise_key)
+                    : mx::random::normal({popsize, n}, mx::float32, noise_key);
+
+  // y_k = B @ (D * z_k)  =>  row form: Y = (Z * D) @ B^T
+  auto y = mx::matmul(z * state.D, mx::transpose(state.B));
+  auto solutions = state.mean + state.sigma * y;
+
+  CMAESState next_state = state;
+  next_state.rng_key = next_key;
+  return {solutions, next_state};
+}
+
+CMAESState cma_es_tell(
+    const CMAESState& state,
+    const mx::array& solutions,
+    const mx::array& fitness,
+    const CMAESConfig& config) {
+  int popsize = resolve_cma_popsize(config);
+  int n = config.num_dims;
+  double nd = static_cast<double>(n);
+
+  auto f = mx::reshape(mx::astype(fitness, mx::float32), {popsize});
+  auto [best_params, best_fitness] =
+      update_best(state.best_params, state.best_fitness, solutions, f);
+
+  // Number of parents mu and log-recombination weights (Hansen 2016)
+  int mu = std::max(
+      1,
+      std::min(popsize, static_cast<int>(std::floor(config.elite_ratio * popsize))));
+
+  std::vector<float> w_vec(static_cast<size_t>(mu), 0.0f);
+  double sum_w = 0.0;
+  for (int i = 0; i < mu; ++i) {
+    double raw = std::log(static_cast<double>(mu) + 0.5) - std::log(static_cast<double>(i + 1));
+    w_vec[static_cast<size_t>(i)] = static_cast<float>(raw);
+    sum_w += raw;
+  }
+  double sum_w2 = 0.0;
+  for (float& w : w_vec) {
+    w = static_cast<float>(static_cast<double>(w) / sum_w);
+    sum_w2 += static_cast<double>(w) * static_cast<double>(w);
+  }
+  double mu_eff = 1.0 / sum_w2;
+
+  // Hansen 2016 strategy constants
+  double c_sigma = (mu_eff + 2.0) / (nd + mu_eff + 5.0);
+  double d_sigma =
+      1.0 + 2.0 * std::max(0.0, std::sqrt((mu_eff - 1.0) / (nd + 1.0)) - 1.0) + c_sigma;
+  double chi_n = std::sqrt(nd) * (1.0 - 1.0 / (4.0 * nd) + 1.0 / (21.0 * nd * nd));
+
+  double c_c = (4.0 + mu_eff / nd) / (nd + 4.0 + 2.0 * mu_eff / nd);
+  double c_1 = 2.0 / ((nd + 1.3) * (nd + 1.3) + mu_eff);
+  double c_mu = std::min(
+      1.0 - c_1,
+      2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nd + 2.0) * (nd + 2.0) + mu_eff));
+
+  auto weights = mx::array(w_vec.data(), {mu}, mx::float32);
+
+  // Select top-mu elites (descending fitness)
+  auto sorted_desc = mx::argsort(-f);
+  auto elite_idx = mx::slice(sorted_desc, {0}, {mu}, {1});
+  auto elites = mx::take(solutions, elite_idx, 0);  // (mu, N)
+
+  // Unscaled displacements y_i = (x_i - m) / sigma
+  auto y_elites = (elites - state.mean) / state.sigma;  // (mu, N)
+  auto y_w = mx::matmul(weights, y_elites);             // (N,)
+  auto next_mean = state.mean + mx::array(config.c_m, mx::float32) * state.sigma * y_w;
+
+  // Step-size evolution path p_sigma (CSA)
+  float ps_coeff = static_cast<float>(std::sqrt(c_sigma * (2.0 - c_sigma) * mu_eff));
+  auto c_inv_y = mx::matmul(y_w, state.invsqrtC);  // invsqrtC is symmetric
+  auto next_p_sigma = mx::array(static_cast<float>(1.0 - c_sigma), mx::float32) * state.p_sigma +
+                      mx::array(ps_coeff, mx::float32) * c_inv_y;
+
+  auto norm_ps = mx::sqrt(mx::sum(mx::square(next_p_sigma)) + mx::array(1e-20f, mx::float32));
+
+  // Generation counter (1-indexed step t for h_sigma)
+  auto next_gen = state.generation + mx::array(1, mx::int32);
+  auto t_f = mx::astype(next_gen, mx::float32);
+
+  // Heaviside stall indicator h_sigma (pure lazy on-device)
+  auto one_minus_cs = mx::array(static_cast<float>(1.0 - c_sigma), mx::float32);
+  auto ps_denom = mx::sqrt(
+      mx::array(1.0f, mx::float32) - mx::power(one_minus_cs, mx::array(2.0f, mx::float32) * t_f));
+  float h_thresh = static_cast<float>((1.4 + 2.0 / (nd + 1.0)) * chi_n);
+  auto h_sig = mx::astype((norm_ps / ps_denom) < mx::array(h_thresh, mx::float32), mx::float32);
+
+  // Step-size adaptation with exponent clamp for outlier safety
+  auto exp_arg = mx::clip(
+      mx::array(static_cast<float>(c_sigma / d_sigma), mx::float32) *
+          (norm_ps / mx::array(static_cast<float>(chi_n), mx::float32) -
+           mx::array(1.0f, mx::float32)),
+      mx::array(-1.0f, mx::float32),
+      mx::array(1.0f, mx::float32));
+  auto next_sigma = mx::clip(
+      state.sigma * mx::exp(exp_arg),
+      mx::array(config.sigma_min, mx::float32),
+      mx::array(config.sigma_max, mx::float32));
+
+  // Covariance evolution path p_c
+  float pc_coeff = static_cast<float>(std::sqrt(c_c * (2.0 - c_c) * mu_eff));
+  auto next_p_c = mx::array(static_cast<float>(1.0 - c_c), mx::float32) * state.p_c +
+                  h_sig * mx::array(pc_coeff, mx::float32) * y_w;
+
+  // Rank-mu covariance estimate: sum_i w_i y_i y_i^T = Y^T diag(w) Y
+  auto weighted_y = mx::expand_dims(weights, 1) * y_elites;
+  auto rank_mu = mx::matmul(mx::transpose(y_elites), weighted_y);
+
+  // Fused rank-1 + rank-mu symmetric covariance update (Metal kernel on GPU)
+  auto delta_h = (mx::array(1.0f, mx::float32) - h_sig) *
+                 mx::array(static_cast<float>(c_c * (2.0 - c_c)), mx::float32);
+  auto cov_decay = mx::array(static_cast<float>(1.0 - c_1 - c_mu), mx::float32) +
+                   mx::array(static_cast<float>(c_1), mx::float32) * delta_h;
+  auto next_C = kernels::fused_cma_cov_update(
+      state.C,
+      next_p_c,
+      rank_mu,
+      cov_decay,
+      static_cast<float>(c_1),
+      static_cast<float>(c_mu));
+
+  // Symmetric eigendecomposition via Accelerate LAPACK on unified-memory CPU stream
+  auto [eigvals, next_B] = mx::linalg::eigh(next_C, "L", mx::Device::cpu);
+  auto next_D = mx::sqrt(mx::maximum(eigvals, mx::array(config.eig_eps, mx::float32)));
+  auto inv_D = mx::array(1.0f, mx::float32) / next_D;
+  auto next_invsqrtC = mx::matmul(next_B * inv_D, mx::transpose(next_B));
+
+  return CMAESState{
+      next_mean,
+      next_sigma,
+      next_p_sigma,
+      next_p_c,
+      next_C,
+      next_B,
+      next_D,
+      next_invsqrtC,
+      best_params,
+      best_fitness,
+      next_gen,
+      state.rng_key};
+}
+
 } // namespace mane

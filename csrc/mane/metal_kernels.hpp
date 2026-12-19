@@ -304,4 +304,69 @@ inline std::tuple<mx::array, mx::array, mx::array> fused_cartpole_step(
   return {outputs[0], outputs[1], outputs[2]};
 }
 
+// ============================================================================
+// Fused CMA-ES symmetric covariance matrix update kernel:
+//   C_out[i, j] = decay * 0.5*(C[i,j] + C[j,i])
+//                 + c1 * p_c[i] * p_c[j]
+//                 + cmu * 0.5*(rank_mu[i,j] + rank_mu[j,i])
+//   Eliminates the temporary N x N outer product and enforces exact symmetry
+//   in a single Metal pass.
+// ============================================================================
+inline mx::array fused_cma_cov_update(
+    const mx::array& C,
+    const mx::array& p_c,
+    const mx::array& rank_mu,
+    const mx::array& decay,
+    float c1,
+    float cmu) {
+  auto decay_1d = mx::astype(mx::reshape(decay, {1}), mx::float32);
+  if (!is_gpu_active()) {
+    auto C_sym = mx::array(0.5f, mx::float32) * (C + mx::transpose(C));
+    auto r_sym = mx::array(0.5f, mx::float32) * (rank_mu + mx::transpose(rank_mu));
+    auto outer_pc = mx::expand_dims(p_c, 1) * mx::expand_dims(p_c, 0);
+    auto next_C = decay_1d * C_sym + mx::array(c1, mx::float32) * outer_pc +
+                  mx::array(cmu, mx::float32) * r_sym;
+    return mx::array(0.5f, mx::float32) * (next_C + mx::transpose(next_C));
+  }
+
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_cma_cov_update",
+      {"C", "p_c", "rank_mu", "decay_arr", "hparams"},
+      {"C_out"},
+      R"(
+        uint j = thread_position_in_grid.x;
+        uint i = thread_position_in_grid.y;
+        uint n = C_shape[0];
+        if (i >= n || j >= n) return;
+
+        float decay = decay_arr[0];
+        float c1 = hparams[0];
+        float cmu = hparams[1];
+
+        uint ij = i * n + j;
+        uint ji = j * n + i;
+
+        float c_sym = 0.5f * (C[ij] + C[ji]);
+        float r_sym = 0.5f * (rank_mu[ij] + rank_mu[ji]);
+        float pc_ij = p_c[i] * p_c[j];
+
+        C_out[ij] = decay * c_sym + c1 * pc_ij + cmu * r_sym;
+      )");
+
+  int n = C.shape(0);
+  auto hparams = mx::array({c1, cmu}, mx::float32);
+  int tg = std::min(16, n);
+  auto outputs = kernel(
+      {C, p_c, rank_mu, decay_1d, hparams},
+      {{n, n}},
+      {mx::float32},
+      {n, n, 1},
+      {tg, tg, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device());
+  return outputs[0];
+}
+
 } // namespace mane::kernels
