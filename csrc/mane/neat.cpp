@@ -92,21 +92,33 @@ bool has_connection(const NeatGenome& g, int32_t in_node, int32_t out_node) {
   return false;
 }
 
-// Check if `target` is reachable from `start` along existing connections (for DAG cycle prevention)
+// Allocation-free DAG reachability check using stack arrays (max_nodes <= 128)
 bool is_reachable(const NeatGenome& g, int32_t start, int32_t target) {
   if (start == target) return true;
-  std::unordered_set<int32_t> visited;
-  std::queue<int32_t> q;
-  q.push(start);
-  visited.insert(start);
-  while (!q.empty()) {
-    int32_t u = q.front();
-    q.pop();
+  int32_t visited[128];
+  int32_t q[128];
+  int v_cnt = 0;
+  int q_head = 0, q_tail = 0;
+
+  visited[v_cnt++] = start;
+  q[q_tail++] = start;
+
+  while (q_head < q_tail) {
+    int32_t u = q[q_head++];
     for (const auto& c : g.connections) {
       if (c.in_node == u) {
-        if (c.out_node == target) return true;
-        if (visited.insert(c.out_node).second) {
-          q.push(c.out_node);
+        int32_t v = c.out_node;
+        if (v == target) return true;
+        bool seen = false;
+        for (int k = 0; k < v_cnt; ++k) {
+          if (visited[k] == v) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && v_cnt < 128 && q_tail < 128) {
+          visited[v_cnt++] = v;
+          q[q_tail++] = v;
         }
       }
     }
@@ -226,29 +238,29 @@ void mutate_toggle_connection(NeatGenome& g, FastRng& rng) {
 
 NeatGenome crossover(
     const NeatGenome& parent1,
+    float fit1,
     const NeatGenome& parent2,
+    float fit2,
     const NeatConfig& cfg,
     FastRng& rng) {
   // Ensure p1 is the fitter parent (or random tie-break on equal fitness)
   const NeatGenome* p1 = &parent1;
   const NeatGenome* p2 = &parent2;
-  bool equal_fit = std::abs(parent1.fitness - parent2.fitness) < 1e-7f;
-  if (parent2.fitness > parent1.fitness || (equal_fit && rng.uniform() < 0.5f)) {
+  bool equal_fit = std::abs(fit1 - fit2) < 1e-7f;
+  if (fit2 > fit1 || (equal_fit && rng.uniform() < 0.5f)) {
     std::swap(p1, p2);
   }
 
   NeatGenome child;
-  // Inherit all nodes from fitter parent (and bias randomly if shared with p2)
-  std::unordered_map<int32_t, const NeatNodeGene*> p2_nodes;
-  p2_nodes.reserve(p2->nodes.size());
-  for (const auto& n : p2->nodes) p2_nodes.emplace(n.id, &n);
-
+  // Inherit all nodes from fitter parent (allocation-free linear lookup for small node lists)
   child.nodes.reserve(p1->nodes.size());
   for (const auto& n : p1->nodes) {
     NeatNodeGene gene = n;
-    auto it = p2_nodes.find(n.id);
-    if (it != p2_nodes.end() && rng.uniform() < 0.5f) {
-      gene.bias = it->second->bias;
+    for (const auto& n2 : p2->nodes) {
+      if (n2.id == n.id) {
+        if (rng.uniform() < 0.5f) gene.bias = n2.bias;
+        break;
+      }
     }
     child.nodes.push_back(gene);
   }
@@ -398,8 +410,21 @@ NeatBatch neat_compile_batch(const std::vector<NeatGenome>& genomes, const NeatC
   int P = static_cast<int>(genomes.size());
   int n_in = config.num_inputs;
   int n_out = config.num_outputs;
-  int max_n = config.max_nodes;
-  int max_c = config.max_conns;
+
+  // Tight dynamic padding: shrink GPU buffers to the actual max topology in this generation!
+  int max_n = n_in + n_out;
+  int max_c = 1;
+  for (int p = 0; p < P; ++p) {
+    const auto& g = genomes[static_cast<size_t>(p)];
+    int gn = std::min(config.max_nodes, static_cast<int>(g.nodes.size()));
+    if (gn > max_n) max_n = gn;
+    int gc = 0;
+    for (const auto& c : g.connections) {
+      if (c.enabled) ++gc;
+    }
+    gc = std::min(config.max_conns, gc);
+    if (gc > max_c) max_c = gc;
+  }
 
   std::vector<float> h_bias(static_cast<size_t>(P * max_n), 0.0f);
   std::vector<int32_t> h_act(static_cast<size_t>(P * max_n), 0);
@@ -409,108 +434,171 @@ NeatBatch neat_compile_batch(const std::vector<NeatGenome>& genomes, const NeatC
   std::vector<int32_t> h_esrc(static_cast<size_t>(P * max_c), 0);
   std::vector<float> h_ew(static_cast<size_t>(P * max_c), 0.0f);
 
+  // Zero-allocation per-genome CSR topological compiler using stack scratch buffers
+  struct NodeRef {
+    int32_t id;
+    const NeatNodeGene* ptr;
+  };
+  NodeRef sorted_nodes[128];
+  int hid_slot[128];     // indices into sorted_nodes for hidden nodes
+  int indeg[128];        // Kahn in-degrees per hidden slot
+  int topo_order[128];   // hidden slots in topological order
+  uint8_t placed[128];
+  int local_of_slot[128];
+  int deg_count[128];
+  int write_cursor[128];
+
+  auto find_slot = [](const NodeRef* arr, int count, int32_t id) -> int {
+    int lo = 0, hi = count - 1;
+    while (lo <= hi) {
+      int mid = (lo + hi) >> 1;
+      if (arr[mid].id == id) return mid;
+      if (arr[mid].id < id) lo = mid + 1;
+      else hi = mid - 1;
+    }
+    return -1;
+  };
+
   for (int p = 0; p < P; ++p) {
     const auto& g = genomes[static_cast<size_t>(p)];
-
-    // Collect hidden node ids and map node_id -> pointer
-    std::unordered_map<int32_t, const NeatNodeGene*> node_map;
-    std::vector<int32_t> hidden_ids;
-    node_map.reserve(g.nodes.size());
-    for (const auto& n : g.nodes) {
-      node_map.emplace(n.id, &n);
-      if (n.type == NeatNodeType::Hidden) {
-        hidden_ids.push_back(n.id);
-      }
+    int num_nodes = std::min(128, static_cast<int>(g.nodes.size()));
+    for (int i = 0; i < num_nodes; ++i) {
+      sorted_nodes[i] = NodeRef{g.nodes[static_cast<size_t>(i)].id, &g.nodes[static_cast<size_t>(i)]};
     }
-    std::sort(hidden_ids.begin(), hidden_ids.end());
+    std::sort(sorted_nodes, sorted_nodes + num_nodes, [](const NodeRef& a, const NodeRef& b) {
+      return a.id < b.id;
+    });
 
-    // Kahn's topological sort over hidden nodes (using enabled hidden->hidden edges)
-    std::unordered_map<int32_t, int> indegree;
-    std::unordered_map<int32_t, std::vector<int32_t>> adj;
-    for (int32_t hid : hidden_ids) indegree[hid] = 0;
-    for (const auto& c : g.connections) {
-      if (!c.enabled) continue;
-      if (indegree.count(c.in_node) && indegree.count(c.out_node)) {
-        adj[c.in_node].push_back(c.out_node);
-        indegree[c.out_node]++;
+    int h_cnt = 0;
+    for (int i = 0; i < num_nodes; ++i) {
+      local_of_slot[i] = -1;
+      if (sorted_nodes[i].ptr->type == NeatNodeType::Hidden) {
+        hid_slot[h_cnt] = i;
+        indeg[h_cnt] = 0;
+        placed[h_cnt] = 0;
+        ++h_cnt;
       }
     }
 
-    std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>> ready;
-    for (int32_t hid : hidden_ids) {
-      if (indegree[hid] == 0) ready.push(hid);
-    }
-    std::vector<int32_t> topo_hidden;
-    topo_hidden.reserve(hidden_ids.size());
-    while (!ready.empty()) {
-      int32_t u = ready.top();
-      ready.pop();
-      topo_hidden.push_back(u);
-      for (int32_t v : adj[u]) {
-        if (--indegree[v] == 0) ready.push(v);
-      }
-    }
-    // Safety fallback if any cycle ever crept in: append remaining hidden nodes
-    if (topo_hidden.size() < hidden_ids.size()) {
-      std::unordered_set<int32_t> placed(topo_hidden.begin(), topo_hidden.end());
-      for (int32_t hid : hidden_ids) {
-        if (!placed.count(hid)) topo_hidden.push_back(hid);
+    // Map sorted_nodes slot -> hidden index [0..h_cnt-1] (or -1)
+    int hid_idx_of_slot[128];
+    for (int i = 0; i < num_nodes; ++i) hid_idx_of_slot[i] = -1;
+    for (int h = 0; h < h_cnt; ++h) hid_idx_of_slot[hid_slot[h]] = h;
+
+    // Count hidden->hidden in-degrees (skip if no hidden nodes!)
+    if (h_cnt > 1) {
+      for (const auto& c : g.connections) {
+        if (!c.enabled) continue;
+        int su = find_slot(sorted_nodes, num_nodes, c.in_node);
+        int sv = find_slot(sorted_nodes, num_nodes, c.out_node);
+        if (su >= 0 && sv >= 0 && hid_idx_of_slot[su] >= 0 && hid_idx_of_slot[sv] >= 0) {
+          indeg[hid_idx_of_slot[sv]]++;
+        }
       }
     }
 
-    // Build final local index ordering: [Inputs (0..n_in-1), TopoHidden, Outputs]
-    int n_hid = std::min(static_cast<int>(topo_hidden.size()), max_n - n_in - n_out);
+    // Kahn's topological sort over hidden nodes (picking lowest ID first for determinism)
+    int topo_len = 0;
+    while (topo_len < h_cnt) {
+      int pick = -1;
+      for (int h = 0; h < h_cnt; ++h) {
+        if (!placed[h] && indeg[h] == 0) {
+          pick = h;
+          break;
+        }
+      }
+      if (pick < 0) {
+        // Fallback if any cycle existed
+        for (int h = 0; h < h_cnt; ++h) {
+          if (!placed[h]) {
+            pick = h;
+            break;
+          }
+        }
+      }
+      placed[pick] = 1;
+      topo_order[topo_len++] = pick;
+      int32_t u_id = sorted_nodes[hid_slot[pick]].id;
+      if (h_cnt > 1) {
+        for (const auto& c : g.connections) {
+          if (!c.enabled || c.in_node != u_id) continue;
+          int sv = find_slot(sorted_nodes, num_nodes, c.out_node);
+          if (sv >= 0) {
+            int hv = hid_idx_of_slot[sv];
+            if (hv >= 0 && !placed[hv]) indeg[hv]--;
+          }
+        }
+      }
+    }
+
+    int n_hid = std::min(topo_len, max_n - n_in - n_out);
     int n_total = n_in + n_hid + n_out;
     h_ncount[static_cast<size_t>(p)] = n_total;
 
-    std::unordered_map<int32_t, int> local_idx;
-    local_idx.reserve(static_cast<size_t>(n_total));
+    // Assign local topological indices: [Inputs (0..n_in-1), TopoHidden, Outputs]
     for (int i = 0; i < n_in; ++i) {
-      local_idx[i] = i;
+      int s = find_slot(sorted_nodes, num_nodes, i);
+      if (s >= 0) local_of_slot[s] = i;
     }
+    int n_base = p * max_n;
     for (int h = 0; h < n_hid; ++h) {
-      int32_t id = topo_hidden[static_cast<size_t>(h)];
+      int slot = hid_slot[topo_order[h]];
       int loc = n_in + h;
-      local_idx[id] = loc;
-      const auto* ng = node_map[id];
-      h_bias[static_cast<size_t>(p * max_n + loc)] = ng->bias;
-      h_act[static_cast<size_t>(p * max_n + loc)] = static_cast<int32_t>(ng->activation);
+      local_of_slot[slot] = loc;
+      const NeatNodeGene* ng = sorted_nodes[slot].ptr;
+      h_bias[static_cast<size_t>(n_base + loc)] = ng->bias;
+      h_act[static_cast<size_t>(n_base + loc)] = static_cast<int32_t>(ng->activation);
     }
     for (int o = 0; o < n_out; ++o) {
-      int32_t id = n_in + o;
+      int s = find_slot(sorted_nodes, num_nodes, n_in + o);
       int loc = n_in + n_hid + o;
-      local_idx[id] = loc;
-      auto it = node_map.find(id);
-      if (it != node_map.end()) {
-        h_bias[static_cast<size_t>(p * max_n + loc)] = it->second->bias;
-        h_act[static_cast<size_t>(p * max_n + loc)] = static_cast<int32_t>(it->second->activation);
+      if (s >= 0) {
+        local_of_slot[s] = loc;
+        const NeatNodeGene* ng = sorted_nodes[s].ptr;
+        h_bias[static_cast<size_t>(n_base + loc)] = ng->bias;
+        h_act[static_cast<size_t>(n_base + loc)] = static_cast<int32_t>(ng->activation);
       }
     }
 
-    // Bucket enabled forward edges (local_src < local_dst) by local_dst for CSR packing
-    std::vector<std::vector<std::pair<int, float>>> incoming(static_cast<size_t>(n_total));
+    // Two-pass allocation-free CSR edge packing
+    for (int n = 0; n < n_total; ++n) deg_count[n] = 0;
     for (const auto& c : g.connections) {
       if (!c.enabled) continue;
-      auto it_s = local_idx.find(c.in_node);
-      auto it_d = local_idx.find(c.out_node);
-      if (it_s == local_idx.end() || it_d == local_idx.end()) continue;
-      int ls = it_s->second;
-      int ld = it_d->second;
-      if (ls < ld && ld >= n_in) {
-        incoming[static_cast<size_t>(ld)].emplace_back(ls, c.weight);
+      int su = find_slot(sorted_nodes, num_nodes, c.in_node);
+      int sv = find_slot(sorted_nodes, num_nodes, c.out_node);
+      if (su < 0 || sv < 0) continue;
+      int ls = local_of_slot[su];
+      int ld = local_of_slot[sv];
+      if (ls >= 0 && ld >= n_in && ls < ld) {
+        deg_count[ld]++;
       }
     }
 
     int cursor = 0;
     for (int n = 0; n < n_total; ++n) {
-      h_estart[static_cast<size_t>(p * max_n + n)] = cursor;
-      for (const auto& [src, w] : incoming[static_cast<size_t>(n)]) {
-        if (cursor >= max_c) break;
-        h_esrc[static_cast<size_t>(p * max_c + cursor)] = src;
-        h_ew[static_cast<size_t>(p * max_c + cursor)] = w;
-        ++cursor;
+      h_estart[static_cast<size_t>(n_base + n)] = cursor;
+      write_cursor[n] = cursor;
+      int take = std::min(deg_count[n], max_c - cursor);
+      cursor += take;
+      h_eend[static_cast<size_t>(n_base + n)] = cursor;
+    }
+
+    int e_base = p * max_c;
+    for (const auto& c : g.connections) {
+      if (!c.enabled) continue;
+      int su = find_slot(sorted_nodes, num_nodes, c.in_node);
+      int sv = find_slot(sorted_nodes, num_nodes, c.out_node);
+      if (su < 0 || sv < 0) continue;
+      int ls = local_of_slot[su];
+      int ld = local_of_slot[sv];
+      if (ls >= 0 && ld >= n_in && ls < ld) {
+        int pos = write_cursor[ld];
+        if (pos < h_eend[static_cast<size_t>(n_base + ld)]) {
+          h_esrc[static_cast<size_t>(e_base + pos)] = ls;
+          h_ew[static_cast<size_t>(e_base + pos)] = c.weight;
+          write_cursor[ld] = pos + 1;
+        }
       }
-      h_eend[static_cast<size_t>(p * max_n + n)] = cursor;
     }
   }
 
@@ -533,27 +621,27 @@ std::pair<NeatBatch, NeatState> neat_ask(const NeatState& state, const NeatConfi
   return {neat_compile_batch(state.population, config), state};
 }
 
-NeatState neat_tell(
-    const NeatState& state,
+void neat_tell_inplace(
+    NeatState& next,
     const mx::array& fitness,
     const NeatConfig& config) {
-  NeatState next = state;
   FastRng rng(next.rng_state);
 
-  int P = static_cast<int>(next.population.size());
+  const auto& pop = next.population;
+  int P = static_cast<int>(pop.size());
   auto f_arr = mx::reshape(mx::astype(fitness, mx::float32), {P});
   mx::eval(f_arr);
   const float* f_ptr = f_arr.data<float>();
 
-  // 1. Assign fitnesses and track global best genome
+  // 1. Track fitnesses and global best genome
   float min_fit = std::numeric_limits<float>::infinity();
   for (int i = 0; i < P; ++i) {
     float fi = f_ptr[i];
-    next.population[static_cast<size_t>(i)].fitness = fi;
     if (fi < min_fit) min_fit = fi;
     if (fi > next.best_fitness) {
       next.best_fitness = fi;
-      next.best_genome = next.population[static_cast<size_t>(i)];
+      next.best_genome = pop[static_cast<size_t>(i)];
+      next.best_genome.fitness = fi;
     }
   }
 
@@ -562,12 +650,11 @@ NeatState neat_tell(
     sp.member_indices.clear();
   }
   for (int i = 0; i < P; ++i) {
-    auto& g = next.population[static_cast<size_t>(i)];
+    const auto& g = pop[static_cast<size_t>(i)];
     bool placed = false;
     for (auto& sp : next.species) {
       if (neat_compatibility_distance(g, sp.representative, config) <= next.compat_threshold) {
         sp.member_indices.push_back(i);
-        g.species_id = sp.id;
         placed = true;
         break;
       }
@@ -577,9 +664,8 @@ NeatState neat_tell(
       sp.id = next.next_species_id++;
       sp.representative = g;
       sp.member_indices.push_back(i);
-      sp.best_fitness = g.fitness;
+      sp.best_fitness = f_ptr[i];
       sp.stagnation = 0;
-      g.species_id = sp.id;
       next.species.push_back(std::move(sp));
     }
   }
@@ -611,11 +697,8 @@ NeatState neat_tell(
     std::sort(
         sp.member_indices.begin(),
         sp.member_indices.end(),
-        [&](int a, int b) {
-          return next.population[static_cast<size_t>(a)].fitness >
-                 next.population[static_cast<size_t>(b)].fitness;
-        });
-    float sp_max = next.population[static_cast<size_t>(sp.member_indices.front())].fitness;
+        [&](int a, int b) { return f_ptr[a] > f_ptr[b]; });
+    float sp_max = f_ptr[sp.member_indices.front()];
     if (sp_max > sp.best_fitness + 1e-6f) {
       sp.best_fitness = sp_max;
       sp.stagnation = 0;
@@ -626,9 +709,8 @@ NeatState neat_tell(
       global_species_best = sp_max;
       global_best_species_idx = static_cast<int>(s);
     }
-    // Pick a random member as next generation's representative
     int rep_idx = sp.member_indices[static_cast<size_t>(rng.randint(static_cast<int>(sp.member_indices.size())))];
-    sp.representative = next.population[static_cast<size_t>(rep_idx)];
+    sp.representative = pop[static_cast<size_t>(rep_idx)];
   }
 
   // 4. Explicit fitness sharing (shifted positive to support negative fitnesses cleanly!)
@@ -638,7 +720,6 @@ NeatState neat_tell(
 
   for (size_t s = 0; s < next.species.size(); ++s) {
     const auto& sp = next.species[s];
-    // Protect top-performing species from stagnation cull
     if (sp.stagnation >= config.max_stagnation && static_cast<int>(s) != global_best_species_idx &&
         next.species.size() > 1) {
       species_adj_mean[s] = 0.0;
@@ -646,7 +727,7 @@ NeatState neat_tell(
     }
     double sum_f = 0.0;
     for (int idx : sp.member_indices) {
-      sum_f += static_cast<double>(next.population[static_cast<size_t>(idx)].fitness + shift);
+      sum_f += static_cast<double>(f_ptr[idx] + shift);
     }
     double mean_f = sum_f / static_cast<double>(sp.member_indices.size());
     species_adj_mean[s] = mean_f;
@@ -663,7 +744,6 @@ NeatState neat_tell(
       allocated += k;
     }
   }
-  // Distribute rounding remainder to best species
   int remainder = P - allocated;
   if (remainder > 0 && !next.species.empty()) {
     offspring[static_cast<size_t>(global_best_species_idx)] += remainder;
@@ -680,7 +760,11 @@ NeatState neat_tell(
 
     int elites = std::min(count, std::min(config.species_elitism, static_cast<int>(sp.member_indices.size())));
     for (int e = 0; e < elites; ++e) {
-      next_pop.push_back(next.population[static_cast<size_t>(sp.member_indices[static_cast<size_t>(e)])]);
+      int idx = sp.member_indices[static_cast<size_t>(e)];
+      NeatGenome elite = pop[static_cast<size_t>(idx)];
+      elite.fitness = f_ptr[idx];
+      elite.species_id = sp.id;
+      next_pop.push_back(std::move(elite));
     }
 
     int pool_size = std::max(
@@ -690,11 +774,11 @@ NeatState neat_tell(
 
     for (int c = elites; c < count; ++c) {
       int idx1 = sp.member_indices[static_cast<size_t>(rng.randint(pool_size))];
-      const auto& p1 = next.population[static_cast<size_t>(idx1)];
+      const auto& p1 = pop[static_cast<size_t>(idx1)];
       NeatGenome child;
       if (pool_size > 1 && rng.uniform() < config.crossover_rate) {
         int idx2 = sp.member_indices[static_cast<size_t>(rng.randint(pool_size))];
-        child = crossover(p1, next.population[static_cast<size_t>(idx2)], config, rng);
+        child = crossover(p1, f_ptr[idx1], pop[static_cast<size_t>(idx2)], f_ptr[idx2], config, rng);
       } else {
         child = p1;
       }
@@ -709,11 +793,11 @@ NeatState neat_tell(
       if (rng.uniform() < config.toggle_conn_rate) {
         mutate_toggle_connection(child, rng);
       }
+      child.species_id = sp.id;
       next_pop.push_back(std::move(child));
     }
   }
 
-  // Guard against any edge-case underfill
   while (static_cast<int>(next_pop.size()) < P) {
     next_pop.push_back(next.best_genome);
   }
@@ -721,6 +805,14 @@ NeatState neat_tell(
   next.population = std::move(next_pop);
   next.generation += 1;
   next.rng_state = rng.s;
+}
+
+NeatState neat_tell(
+    const NeatState& state,
+    const mx::array& fitness,
+    const NeatConfig& config) {
+  NeatState next = state;
+  neat_tell_inplace(next, fitness, config);
   return next;
 }
 

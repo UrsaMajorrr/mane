@@ -104,12 +104,11 @@ class NEAT:
 
     def ask(self) -> _core.NeatBatch:
         """Compile the current variable-topology population into a GPU-ready CSR batch."""
-        batch, self._state = _core.neat_ask(self._state, self.config)
-        return batch
+        return _core.neat_compile_state(self._state, self.config)
 
     def tell(self, fitness: mx.array) -> None:
         """Speciate, share fitness, crossover, and structurally mutate the population."""
-        self._state = _core.neat_tell(self._state, fitness, self.config)
+        _core.neat_tell_inplace(self._state, fitness, self.config)
 
     @staticmethod
     def forward(batch: _core.NeatBatch, x: mx.array) -> mx.array:

@@ -70,6 +70,9 @@ mx::array centered_rank_shaping(const mx::array& fitness) {
   if (n <= 1) {
     return mx::zeros({n}, mx::float32);
   }
+  if (kernels::is_gpu_active()) {
+    return kernels::fused_centered_rank_from_order(mx::argsort(f));
+  }
   auto ranks = mx::astype(mx::argsort(mx::argsort(f)), mx::float32);
   return ranks / mx::array(static_cast<float>(n - 1), mx::float32) -
          mx::array(0.5f, mx::float32);
@@ -144,6 +147,9 @@ mx::array snes_utility_shaping(const mx::array& fitness) {
     return mx::zeros({n}, mx::float32);
   }
   const auto& util_table = cached_snes_utility_table(n);
+  if (kernels::is_gpu_active()) {
+    return kernels::fused_utility_scatter_from_order(mx::argsort(f), util_table);
+  }
   auto ranks = mx::argsort(mx::argsort(f));
   return mx::take(util_table, ranks);
 }
@@ -265,8 +271,15 @@ std::pair<mx::array, OpenAIESState> openai_es_ask(
     const OpenAIESState& state,
     const OpenAIESConfig& config) {
   auto [next_key, noise_key] = mx::random::split(state.rng_key);
-  auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
-  auto solutions = state.mean + state.sigma * eps;
+  mx::array solutions = state.mean;
+  if (kernels::is_gpu_active() && config.popsize >= 2 && (config.popsize % 2 == 0)) {
+    auto [k1, k2] = mx::random::split(noise_key);
+    auto z_half = mx::random::normal({config.popsize / 2, config.num_dims}, mx::float32, k1);
+    solutions = kernels::fused_antithetic_ask(state.mean, state.sigma, z_half, false);
+  } else {
+    auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
+    solutions = state.mean + state.sigma * eps;
+  }
 
   OpenAIESState next_state = state;
   next_state.rng_key = next_key;
@@ -282,19 +295,14 @@ OpenAIESState openai_es_tell(
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
 
+  auto next_gen = state.generation + mx::array(1, mx::int32);
   auto shaped = config.use_rank_shaping ? centered_rank_shaping(f) : zscore_shaping(f);
-
-  // Normalized perturbations eps = (solutions - mean) / sigma
   auto eps = (solutions - state.mean) / state.sigma;
-
-  // Ascent gradient estimate: (1 / (popsize * sigma)) * (shaped @ eps)
   auto inv_scale = mx::array(1.0f / static_cast<float>(config.popsize), mx::float32) / state.sigma;
   auto grad = mx::matmul(shaped, eps) * inv_scale;
   if (config.l2_decay > 0.0f) {
     grad = grad - mx::array(config.l2_decay, mx::float32) * state.mean;
   }
-
-  auto next_gen = state.generation + mx::array(1, mx::int32);
   auto [next_mean, next_m, next_v] = kernels::fused_adam_ascent(
       state.mean,
       state.m,
@@ -349,9 +357,16 @@ std::pair<mx::array, SNESState> snes_ask(
     const SNESState& state,
     const SNESConfig& config) {
   auto [next_key, noise_key] = mx::random::split(state.rng_key);
-  auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
-  auto sigma = mx::exp(state.log_sigma);
-  auto solutions = state.mean + sigma * eps;
+  mx::array solutions = state.mean;
+  if (kernels::is_gpu_active() && config.popsize >= 2 && (config.popsize % 2 == 0)) {
+    auto [k1, k2] = mx::random::split(noise_key);
+    auto z_half = mx::random::normal({config.popsize / 2, config.num_dims}, mx::float32, k1);
+    solutions = kernels::fused_antithetic_ask(state.mean, state.log_sigma, z_half, true);
+  } else {
+    auto eps = sample_antithetic_noise(config.popsize, config.num_dims, noise_key);
+    auto sigma = mx::exp(state.log_sigma);
+    solutions = state.mean + sigma * eps;
+  }
 
   SNESState next_state = state;
   next_state.rng_key = next_key;
@@ -367,18 +382,18 @@ SNESState snes_tell(
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
 
-  auto u = snes_utility_shaping(f);  // (popsize,)
-  auto sigma = mx::exp(state.log_sigma);
-  auto eps = (solutions - state.mean) / sigma;
-
-  auto grad_mean = mx::matmul(u, eps);                                 // (num_dims,)
-  auto grad_sigma = mx::matmul(u, mx::square(eps) - mx::array(1.0f));  // (num_dims,)
-
   float lr_sigma = config.lr_sigma;
   if (lr_sigma <= 0.0f) {
     float d = static_cast<float>(config.num_dims);
     lr_sigma = (3.0f + std::log(d)) / (5.0f * std::sqrt(d));
   }
+
+  auto u = snes_utility_shaping(f);  // (popsize,) — single-sort Metal scatter on GPU!
+  auto sigma = mx::exp(state.log_sigma);
+  auto eps = (solutions - state.mean) / sigma;
+
+  auto grad_mean = mx::matmul(u, eps);                                 // (num_dims,)
+  auto grad_sigma = mx::matmul(u, mx::square(eps) - mx::array(1.0f));  // (num_dims,)
 
   auto [next_mean, next_log_sigma] = kernels::fused_snes_update(
       state.mean,

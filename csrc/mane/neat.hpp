@@ -142,9 +142,15 @@ NeatBatch neat_compile_batch(const std::vector<NeatGenome>& genomes, const NeatC
 /// Ask: returns the GPU-ready CSR NeatBatch for the current population.
 std::pair<NeatBatch, NeatState> neat_ask(const NeatState& state, const NeatConfig& config);
 
-/// Tell: assign fitnesses, speciate, apply explicit fitness sharing, crossover, and mutate.
+/// Tell (pure functional): returns updated NeatState.
 NeatState neat_tell(
     const NeatState& state,
+    const mx::array& fitness,
+    const NeatConfig& config);
+
+/// Tell (in-place): avoids copying innovation hash maps & species across generations.
+void neat_tell_inplace(
+    NeatState& state,
     const mx::array& fitness,
     const NeatConfig& config);
 

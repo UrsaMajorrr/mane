@@ -458,8 +458,16 @@ NB_MODULE(_core, m) {
 
   m.def("neat_init", &mane::neat_init, nb::arg("config"), nb::arg("seed") = 0);
   m.def("neat_compile_batch", &mane::neat_compile_batch, nb::arg("genomes"), nb::arg("config"));
+  m.def(
+      "neat_compile_state",
+      [](const mane::NeatState& s, const mane::NeatConfig& c) {
+        return mane::neat_compile_batch(s.population, c);
+      },
+      nb::arg("state"),
+      nb::arg("config"));
   m.def("neat_ask", &mane::neat_ask, nb::arg("state"), nb::arg("config"));
   m.def("neat_tell", &mane::neat_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("config"));
+  m.def("neat_tell_inplace", &mane::neat_tell_inplace, nb::arg("state"), nb::arg("fitness"), nb::arg("config"));
   m.def(
       "neat_compatibility_distance",
       &mane::neat_compatibility_distance,

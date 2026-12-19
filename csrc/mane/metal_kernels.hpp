@@ -165,6 +165,101 @@ inline std::pair<mx::array, mx::array> fused_snes_update(
 }
 
 // ============================================================================
+// Single-dispatch fused antithetic ask kernel (eliminates neg + concat + mul + add):
+//   solutions[p, d]          = mean[d] + sigma[d or 0] * z_half[p, d]
+//   solutions[half + p, d]   = mean[d] - sigma[d or 0] * z_half[p, d]
+// ============================================================================
+inline mx::array fused_antithetic_ask(
+    const mx::array& mean,
+    const mx::array& sigma,
+    const mx::array& z_half,
+    bool vector_sigma) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_antithetic_ask",
+      {"mean", "sigma", "z_half", "meta"},
+      {"solutions"},
+      R"(
+        uint d = thread_position_in_grid.x;
+        uint p = thread_position_in_grid.y;
+        uint half_p = uint(meta[0]);
+        uint D = uint(meta[1]);
+        int vec_sig = meta[2];
+        if (p >= half_p || d >= D) return;
+
+        float mu = mean[d];
+        float s = vec_sig != 0 ? metal::exp(sigma[d]) : sigma[0];
+        float delta = s * z_half[p * D + d];
+        solutions[p * D + d] = mu + delta;
+        solutions[(half_p + p) * D + d] = mu - delta;
+      )");
+
+  int half_p = z_half.shape(0);
+  int D = mean.shape(0);
+  auto sig_1d = vector_sigma ? sigma : mx::reshape(sigma, {1});
+  auto meta = mx::array({half_p, D, vector_sigma ? 1 : 0}, mx::int32);
+  int tgx = std::min(32, D);
+  int tgy = std::min(8, half_p);
+  return kernel(
+      {mean, sig_1d, z_half, meta},
+      {{half_p * 2, D}},
+      {mx::float32},
+      {D, half_p, 1},
+      {tgx, tgy, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// ============================================================================
+// Single-sort O(P) rank / utility scatter kernels (eliminates 2nd GPU argsort):
+//   Given `order = argsort(fitness)` (ascending), scatters shaped values to
+//   original indices in a single coalesced pass.
+// ============================================================================
+inline mx::array fused_centered_rank_from_order(const mx::array& order) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_centered_rank_scatter",
+      {"order"},
+      {"out"},
+      R"(
+        uint k = thread_position_in_grid.x;
+        uint n = order_shape[0];
+        if (k >= n) return;
+        float val = (n > 1) ? (float(k) / float(n - 1) - 0.5f) : 0.0f;
+        out[uint(order[k])] = val;
+      )");
+  int n = order.shape(0);
+  int tg = pick_threadgroup_x(n);
+  return kernel(
+      {order}, {{n}}, {mx::float32}, {n, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, mx::default_device())[0];
+}
+
+inline mx::array fused_utility_scatter_from_order(const mx::array& order, const mx::array& util_table) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_utility_scatter",
+      {"order", "util_table"},
+      {"out"},
+      R"(
+        uint k = thread_position_in_grid.x;
+        uint n = order_shape[0];
+        if (k >= n) return;
+        out[uint(order[k])] = util_table[k];
+      )");
+  int n = order.shape(0);
+  int tg = pick_threadgroup_x(n);
+  return kernel(
+      {order, util_table},
+      {{n}},
+      {mx::float32},
+      {n, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// ============================================================================
 // Fused vectorized CartPole physics step kernel (updates obs, done, reward, steps
 // in a single Metal dispatch):
 //   state: (B, 4) float32 -> [x, x_dot, theta, theta_dot]
@@ -371,14 +466,14 @@ inline mx::array fused_cartpole_rollout_mlp2(
                       + x_dot * w1[H + j]
                       + theta * w1[2 * H + j]
                       + theta_dot * w1[3 * H + j];
-            float act = metal::tanh(pre);
+            float act = metal::fast::tanh(pre);
             logit0 += act * w2[2 * j];
             logit1 += act * w2[2 * j + 1];
           }
 
           float force = (logit1 > logit0) ? 10.0f : -10.0f;
-          float cos_t = metal::cos(theta);
-          float sin_t = metal::sin(theta);
+          float cos_t = metal::fast::cos(theta);
+          float sin_t = metal::fast::sin(theta);
 
           float temp = (force + polemass_length * theta_dot * theta_dot * sin_t) / total_mass;
           float theta_acc = (gravity * sin_t - cos_t * temp) /
@@ -552,8 +647,16 @@ inline mx::array fused_cma_cov_update(
 
 // ============================================================================
 // Single-dispatch fused Metal CSR forward pass for variable-topology NEAT DAGs:
-//   Evaluates all (P, B) genome-sample pairs in one GPU launch in O(|E|) time.
+//   Templated on MAX_N (16/32/64/128) so thread-local activations stay in GPU
+//   registers with zero spilling.
 // ============================================================================
+inline int pick_neat_max_n_bucket(int max_nodes) {
+  if (max_nodes <= 16) return 16;
+  if (max_nodes <= 32) return 32;
+  if (max_nodes <= 64) return 64;
+  return 128;
+}
+
 inline mx::array fused_neat_forward(
     const mx::array& node_bias,
     const mx::array& node_act,
@@ -571,7 +674,7 @@ inline mx::array fused_neat_forward(
     int max_conns,
     bool shared_x) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_neat_forward",
+      "mane_fused_neat_forward_t",
       {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "x", "meta"},
       {"out"},
       R"(
@@ -591,7 +694,7 @@ inline mx::array fused_neat_forward(
         uint n_base = p * max_n;
         uint e_base = p * max_c;
 
-        float act[128];
+        float act[MAX_N];
         uint x_base = (shared != 0 ? b : tid) * n_in;
         for (uint i = 0; i < n_in; ++i) {
           act[i] = x[x_base + i];
@@ -624,6 +727,7 @@ inline mx::array fused_neat_forward(
       )");
 
   int total = popsize * batch_size;
+  int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array(
       {popsize, batch_size, num_inputs, num_outputs, max_nodes, max_conns, shared_x ? 1 : 0},
       mx::int32);
@@ -634,7 +738,7 @@ inline mx::array fused_neat_forward(
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},
-      {},
+      {{"MAX_N", bucket}},
       std::nullopt,
       false,
       mx::default_device())[0];
@@ -642,8 +746,7 @@ inline mx::array fused_neat_forward(
 
 // ============================================================================
 // Single-dispatch fused Metal CartPole rollout for variable-topology NEAT DAGs:
-//   Runs all `max_steps` timesteps of sparse topological NEAT forward pass +
-//   CartPole physics in ONE GPU dispatch with instant per-thread early exit.
+//   Templated on MAX_N (16/32/64/128) for register-resident activations!
 // ============================================================================
 inline mx::array fused_neat_cartpole_rollout(
     const mx::array& node_bias,
@@ -660,7 +763,7 @@ inline mx::array fused_neat_cartpole_rollout(
     int max_conns,
     int max_steps) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_neat_cartpole_rollout",
+      "mane_fused_neat_cartpole_rollout_t",
       {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "init_obs", "meta"},
       {"ep_returns"},
       R"(
@@ -685,7 +788,7 @@ inline mx::array fused_neat_cartpole_rollout(
         float theta_dot = init_obs[obs_base + 3];
         float ret = 0.0f;
 
-        float act[128];
+        float act[MAX_N];
 
         const float gravity = 9.8f;
         const float masspole = 0.1f;
@@ -697,33 +800,60 @@ inline mx::array fused_neat_cartpole_rollout(
         const float theta_threshold = 0.20943951023931953f;
 
         for (int t = 0; t < max_steps; ++t) {
-          act[0] = x;
-          act[1] = x_dot;
-          act[2] = theta;
-          act[3] = theta_dot;
+          float logit0, logit1;
+          if (n_total == 6) {
+            // Register-only fast path for minimal 0-hidden-node topology (4 -> 2)
+            float s0 = node_bias[n_base + 4];
+            for (int e = edge_start[n_base + 4]; e < edge_end[n_base + 4]; ++e) {
+              int src = edge_src[e_base + e];
+              float xv = (src == 0) ? x : (src == 1) ? x_dot : (src == 2) ? theta : theta_dot;
+              s0 += edge_weight[e_base + e] * xv;
+            }
+            float s1 = node_bias[n_base + 5];
+            for (int e = edge_start[n_base + 5]; e < edge_end[n_base + 5]; ++e) {
+              int src = edge_src[e_base + e];
+              float xv = (src == 0) ? x : (src == 1) ? x_dot : (src == 2) ? theta : theta_dot;
+              s1 += edge_weight[e_base + e] * xv;
+            }
+            int ak0 = node_act[n_base + 4];
+            int ak1 = node_act[n_base + 5];
+            logit0 = (ak0 == 1) ? metal::fast::tanh(s0)
+                   : (ak0 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s0)))
+                   : (ak0 == 3) ? (s0 > 0.0f ? s0 : 0.0f) : s0;
+            logit1 = (ak1 == 1) ? metal::fast::tanh(s1)
+                   : (ak1 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s1)))
+                   : (ak1 == 3) ? (s1 > 0.0f ? s1 : 0.0f) : s1;
+          } else {
+            act[0] = x;
+            act[1] = x_dot;
+            act[2] = theta;
+            act[3] = theta_dot;
 
-          for (uint n = 4; n < n_total; ++n) {
-            float sum = node_bias[n_base + n];
-            int e0 = edge_start[n_base + n];
-            int e1 = edge_end[n_base + n];
-            for (int e = e0; e < e1; ++e) {
-              sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+            for (uint n = 4; n < n_total; ++n) {
+              float sum = node_bias[n_base + n];
+              int e0 = edge_start[n_base + n];
+              int e1 = edge_end[n_base + n];
+              for (int e = e0; e < e1; ++e) {
+                sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+              }
+              int ak = node_act[n_base + n];
+              if (ak == 1) {
+                act[n] = metal::fast::tanh(sum);
+              } else if (ak == 2) {
+                act[n] = 1.0f / (1.0f + metal::fast::exp(-4.9f * sum));
+              } else if (ak == 3) {
+                act[n] = sum > 0.0f ? sum : 0.0f;
+              } else {
+                act[n] = sum;
+              }
             }
-            int ak = node_act[n_base + n];
-            if (ak == 1) {
-              act[n] = metal::tanh(sum);
-            } else if (ak == 2) {
-              act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
-            } else if (ak == 3) {
-              act[n] = sum > 0.0f ? sum : 0.0f;
-            } else {
-              act[n] = sum;
-            }
+            logit0 = act[out_start];
+            logit1 = act[out_start + 1];
           }
 
-          float force = (act[out_start + 1] > act[out_start]) ? 10.0f : -10.0f;
-          float cos_t = metal::cos(theta);
-          float sin_t = metal::sin(theta);
+          float force = (logit1 > logit0) ? 10.0f : -10.0f;
+          float cos_t = metal::fast::cos(theta);
+          float sin_t = metal::fast::sin(theta);
 
           float temp = (force + polemass_length * theta_dot * theta_dot * sin_t) / total_mass;
           float theta_acc = (gravity * sin_t - cos_t * temp) /
@@ -744,6 +874,7 @@ inline mx::array fused_neat_cartpole_rollout(
       )");
 
   int total = popsize * num_episodes;
+  int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array({popsize, num_episodes, max_nodes, max_conns, max_steps}, mx::int32);
   int tg = pick_threadgroup_x(total);
   return kernel(
@@ -752,7 +883,7 @@ inline mx::array fused_neat_cartpole_rollout(
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},
-      {},
+      {{"MAX_N", bucket}},
       std::nullopt,
       false,
       mx::default_device())[0];

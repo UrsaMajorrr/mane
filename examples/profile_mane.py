@@ -194,7 +194,74 @@ def profile_cartpole():
     print(f"\n  Random-init 128x4 comparison: Python mx.vmap={py_ms:.2f}ms vs C++ rollout={cpp_ms:.2f}ms ({py_ms/cpp_ms:.1f}x faster)")
 
 
+def profile_neat():
+    print("\n" + "=" * 78)
+    print("NEAT PHASE BREAKDOWN (ask/CSR compile vs forward/rollout vs tell/speciation)")
+    print("=" * 78)
+
+    for popsize in [128, 256, 512]:
+        neat = mane.NEAT(
+            num_inputs=4,
+            num_outputs=2,
+            popsize=popsize,
+            hidden_activation="tanh",
+            output_activation="identity",
+            add_node_rate=0.12,
+            add_conn_rate=0.18,
+            target_species=8,
+            seed=7,
+        )
+        # Evolve 20 gens first so genomes have realistic multi-node/multi-edge topologies & species!
+        rng = mx.random.key(0)
+        for _ in range(20):
+            rng, k = mx.random.split(rng)
+            b = neat.ask()
+            fit = neat.cartpole_rollout(b, k, num_episodes=4, max_steps=500)
+            neat.tell(fit)
+
+        avg_hid = sum(g.num_hidden for g in neat.population) / popsize
+        avg_conns = sum(g.num_enabled_connections for g in neat.population) / popsize
+        n_sp = neat.num_species
+
+        # Measure each phase cleanly
+        x = mx.random.normal((64, 4))
+        mx.eval(x)
+
+        iters = 30
+        t_ask = t_fwd = t_cp = t_tell = 0.0
+        for _ in range(iters):
+            rng, k = mx.random.split(rng)
+
+            t0 = time.perf_counter()
+            b = neat.ask()
+            mx.eval(b.node_bias, b.edge_weight)
+            t1 = time.perf_counter()
+
+            out = neat.forward(b, x)
+            mx.eval(out)
+            t2 = time.perf_counter()
+
+            fit = neat.cartpole_rollout(b, k, num_episodes=4, max_steps=500)
+            mx.eval(fit)
+            t3 = time.perf_counter()
+
+            neat.tell(fit)
+            t4 = time.perf_counter()
+
+            t_ask += t1 - t0
+            t_fwd += t2 - t1
+            t_cp += t3 - t2
+            t_tell += t4 - t3
+
+        print(
+            f"  P={popsize:3d} (sp={n_sp:2d}, avgH={avg_hid:.1f}, avgE={avg_conns:.1f}) | "
+            f"ask/CSR={t_ask/iters*1e6:6.1f}us | fwd(64)={t_fwd/iters*1e6:5.1f}us | "
+            f"cp500(x4)={t_cp/iters*1e3:5.2f}ms | tell={t_tell/iters*1e6:6.1f}us"
+        )
+
+
 if __name__ == "__main__":
     profile_strategies()
     profile_cmaes_eigh()
     profile_cartpole()
+    profile_neat()
