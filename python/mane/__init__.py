@@ -2,6 +2,7 @@
 
 from mane import benchmarks, functional, viz
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
+from mane.cppn import CPPN
 from mane.hyperneat import HyperNEAT, Substrate
 from mane.neat import NEAT
 from mane.policy import Policy
@@ -13,6 +14,7 @@ __all__ = [
     "__version__",
     "CartPole",
     "CMAES",
+    "CPPN",
     "HyperNEAT",
     "NEAT",
     "OpenAIES",

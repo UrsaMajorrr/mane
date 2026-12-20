@@ -954,6 +954,9 @@ _ACT_SHORT = {
     _core.NeatActivation.Gaussian: ("gaus", "#f472b6"),
     _core.NeatActivation.Abs: ("abs", "#fb923c"),
     _core.NeatActivation.Cos: ("cos", "#2dd4bf"),
+    _core.NeatActivation.Square: ("x²", "#fbbf24"),
+    _core.NeatActivation.Step: ("step", "#f87171"),
+    _core.NeatActivation.Hat: ("hat", "#c084fc"),
 }
 
 
@@ -1172,12 +1175,215 @@ def animate_hyperneat_evolution(
         plt.close(fig)
 
 
+def animate_cppn_evolution(
+    genomes: Sequence[_core.NeatGenome],
+    fitnesses: Sequence[float],
+    cppn_config: _core.NeatConfig,
+    output_path: str | Path,
+    *,
+    target_image: mx.array | None = None,
+    gen_numbers: Sequence[int] | None = None,
+    metric_fmt: str = "fit={:+.4f}",
+    render_size: tuple[int, int] = (160, 160),
+    include_radius: bool = True,
+    include_time: bool = False,
+    scale: float = 1.0,
+    input_labels: Sequence[str] | None = None,
+    output_labels: Sequence[str] | None = None,
+    title: str = "MANE — CPPN Compositional Pattern Evolution",
+    fps: int = 10,
+    dpi: int = 108,
+    hold_end_frames: int = 14,
+) -> Path:
+    """Render a 3-panel CPPN animation:
+    1) Evolving CPPN topology with basis-function node badges.
+    2) High-resolution RGB/grayscale pattern rendered directly on Metal GPU.
+    3) Target image comparison (or fitness curve when target_image is None).
+    """
+    plt, animation, _, np = _require_viz_deps()
+
+    if not genomes:
+        raise ValueError("genomes must not be empty")
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+
+    rh, rw = render_size
+    batch = _core.neat_compile_batch(list(genomes), cppn_config)
+    rendered = _core.cppn_render_2d(
+        batch,
+        rh,
+        rw,
+        include_radius=include_radius,
+        include_time=include_time,
+        scale=scale,
+    )
+    mx.eval(rendered)
+    imgs_np = np.clip(np.asarray(rendered, dtype=np.float32), 0.0, 1.0)
+    fit_arr = np.asarray(fitnesses, dtype=np.float32)
+
+    target_np = None
+    if target_image is not None:
+        mx.eval(target_image)
+        target_np = np.clip(np.asarray(target_image, dtype=np.float32), 0.0, 1.0)
+
+    if input_labels is None:
+        lbls = ["x", "y"]
+        if include_radius:
+            lbls.append("r")
+        if include_time:
+            lbls.append("t")
+        input_labels = tuple(lbls)
+
+    n_out = int(cppn_config.num_outputs)
+    if output_labels is None:
+        output_labels = ("R", "G", "B") if n_out == 3 else (tuple(f"C{i}" for i in range(n_out)))
+
+    total = len(genomes)
+    gen_labels = list(gen_numbers) if gen_numbers is not None else list(range(1, total + 1))
+    max_gen_lbl = gen_labels[-1]
+    frame_indices = list(range(total)) + [total - 1] * max(0, hold_end_frames)
+
+    first_seen: dict[int, int] = {}
+    for g_idx, g in enumerate(genomes):
+        for n in g.nodes:
+            if n.id not in first_seen:
+                first_seen[n.id] = g_idx
+
+    fig, (ax_net, ax_img, ax_right) = plt.subplots(
+        1, 3, figsize=(15.0, 5.1), gridspec_kw={"width_ratios": [1.35, 1.05, 1.0]}, facecolor=bg
+    )
+    fig.subplots_adjust(left=0.03, right=0.97, top=0.83, bottom=0.11, wspace=0.20)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.955)
+
+    def _show_img(ax, arr):
+        if arr.ndim == 3 and arr.shape[2] == 1:
+            ax.imshow(arr[:, :, 0], cmap="magma", vmin=0.0, vmax=1.0, origin="upper")
+        elif arr.ndim == 2:
+            ax.imshow(arr, cmap="magma", vmin=0.0, vmax=1.0, origin="upper")
+        else:
+            ax.imshow(arr, origin="upper")
+
+    def _draw_frame(idx: int):
+        g = genomes[idx]
+
+        # --- Panel 1: CPPN Topology ---
+        ax_net.clear()
+        ax_net.set_facecolor(panel_bg)
+        ax_net.set_xlim(-0.14, 1.14)
+        ax_net.set_ylim(-0.06, 1.06)
+        ax_net.axis("off")
+        ax_net.set_title(
+            f"CPPN — Gen {gen_labels[idx]}/{max_gen_lbl}  (H={g.num_hidden}, E={g.num_enabled_connections})",
+            color=fg,
+            fontsize=10.0,
+            pad=8,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_net.plot([x0, x1], [y0, y1], color="#475569", lw=0.75, ls=":", alpha=0.35, zorder=1)
+                continue
+            color = emerald if c.weight >= 0.0 else coral
+            lw = 0.85 + min(3.2, abs(c.weight) * 0.55)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.18)
+            ax_net.plot([x0, x1], [y0, y1], color=color, lw=lw, alpha=alpha, zorder=2)
+
+        in_idx = 0
+        out_idx = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            is_new = n.type == _core.NeatNodeType.Hidden and (idx - first_seen.get(n.id, 0) <= 2)
+            if n.type == _core.NeatNodeType.Input:
+                color = cyan
+                lbl = input_labels[in_idx] if in_idx < len(input_labels) else f"I{in_idx}"
+                in_idx += 1
+            elif n.type == _core.NeatNodeType.Output:
+                color = gold
+                lbl = output_labels[out_idx] if out_idx < len(output_labels) else f"O{out_idx}"
+                out_idx += 1
+            else:
+                lbl, color = _ACT_SHORT.get(n.activation, ("h", "#a78bfa"))
+            if is_new:
+                ax_net.scatter([x], [y], s=580, color=gold, alpha=0.35, zorder=3)
+            ax_net.scatter(
+                [x],
+                [y],
+                s=330,
+                color=color,
+                edgecolors=gold if is_new else "#0b1120",
+                linewidths=2.0 if is_new else 1.3,
+                zorder=4,
+            )
+            ax_net.text(x, y, lbl, color="#0b1120", fontsize=7.0, fontweight="bold", ha="center", va="center", zorder=5)
+
+        # --- Panel 2: High-Res Metal Rendered Pattern ---
+        ax_img.clear()
+        ax_img.set_facecolor(panel_bg)
+        _show_img(ax_img, imgs_np[idx])
+        ax_img.set_title(
+            f"CPPN Output ({rh}×{rw})  |  {metric_fmt.format(fit_arr[idx])}",
+            color=emerald if idx == total - 1 else fg,
+            fontsize=10.0,
+            pad=8,
+        )
+        ax_img.set_xticks([])
+        ax_img.set_yticks([])
+        for spine in ax_img.spines.values():
+            spine.set_color("#334155")
+
+        # --- Panel 3: Target Image (or Fitness Curve) ---
+        ax_right.clear()
+        ax_right.set_facecolor(panel_bg)
+        if target_np is not None:
+            _show_img(ax_right, target_np)
+            ax_right.set_title("Target Pattern", color=fg, fontsize=10.0, pad=8)
+            ax_right.set_xticks([])
+            ax_right.set_yticks([])
+            for spine in ax_right.spines.values():
+                spine.set_color("#334155")
+        else:
+            ax_right.set_title("Best Fitness", color=fg, fontsize=10.0, pad=8)
+            ax_right.set_xlabel("Generation", color=muted, fontsize=9)
+            ax_right.set_ylabel("Fitness", color=gold, fontsize=9)
+            ax_right.tick_params(colors=muted, labelsize=8)
+            ax_right.grid(True, color="#1e293b", lw=0.8)
+            for spine in ax_right.spines.values():
+                spine.set_color("#334155")
+            ax_right.set_xlim(0, max(1, total - 1))
+            lo, hi = float(np.min(fit_arr)), float(np.max(fit_arr))
+            pad = max(0.02, 0.08 * (hi - lo))
+            ax_right.set_ylim(lo - pad, hi + pad)
+            ax_right.plot(np.arange(idx + 1), fit_arr[: idx + 1], color=gold, lw=2.3)
+            ax_right.scatter([idx], [fit_arr[idx]], color=gold, s=42, zorder=5)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
     "animate_cartpole_evolution",
+    "animate_cppn_evolution",
     "animate_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",

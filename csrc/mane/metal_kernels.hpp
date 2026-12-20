@@ -722,6 +722,14 @@ inline mx::array fused_neat_forward(
             act[n] = metal::abs(sum);
           } else if (ak == 7) {
             act[n] = metal::cos(3.14159265358979323846f * sum);
+          } else if (ak == 8) {
+            float sq = sum * sum;
+            act[n] = sq > 16.0f ? 16.0f : sq;
+          } else if (ak == 9) {
+            act[n] = sum > 0.0f ? 1.0f : -1.0f;
+          } else if (ak == 10) {
+            float h = 1.0f - metal::abs(sum);
+            act[n] = h > 0.0f ? h : 0.0f;
           } else {
             act[n] = sum;
           }
@@ -859,6 +867,14 @@ inline mx::array fused_neat_cartpole_rollout(
                 act[n] = metal::abs(sum);
               } else if (ak == 7) {
                 act[n] = metal::fast::cos(3.14159265358979323846f * sum);
+              } else if (ak == 8) {
+                float sq = sum * sum;
+                act[n] = sq > 16.0f ? 16.0f : sq;
+              } else if (ak == 9) {
+                act[n] = sum > 0.0f ? 1.0f : -1.0f;
+              } else if (ak == 10) {
+                float h = 1.0f - metal::abs(sum);
+                act[n] = h > 0.0f ? h : 0.0f;
               } else {
                 act[n] = sum;
               }
@@ -990,6 +1006,14 @@ inline mx::array fused_hyperneat_decode(
             act[n] = metal::abs(sum);
           } else if (ak == 7) {
             act[n] = metal::cos(3.14159265358979323846f * sum);
+          } else if (ak == 8) {
+            float sq = sum * sum;
+            act[n] = sq > 16.0f ? 16.0f : sq;
+          } else if (ak == 9) {
+            act[n] = sum > 0.0f ? 1.0f : -1.0f;
+          } else if (ak == 10) {
+            float h = 1.0f - metal::abs(sum);
+            act[n] = h > 0.0f ? h : 0.0f;
           } else {
             act[n] = sum;
           }
@@ -1047,6 +1071,146 @@ inline mx::array fused_hyperneat_decode(
        meta,
        hparams},
       {{popsize, num_queries}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {{"MAX_N", bucket}},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// ============================================================================
+// Single-dispatch fused Metal 2D CPPN image renderer (zero coordinate buffer!):
+//   Generates normalized (x, y, [r], [t]) coordinates on-the-fly in registers
+//   and evaluates all P variable-topology CPPNs over an (H, W) canvas in ONE
+//   GPU launch. Output shape: (P, H, W, num_outputs) float32.
+// ============================================================================
+inline mx::array fused_cppn_render_2d(
+    const mx::array& node_bias,
+    const mx::array& node_act,
+    const mx::array& node_count,
+    const mx::array& edge_start,
+    const mx::array& edge_end,
+    const mx::array& edge_src,
+    const mx::array& edge_weight,
+    int popsize,
+    int height,
+    int width,
+    int num_inputs,
+    int num_outputs,
+    int max_nodes,
+    int max_conns,
+    bool include_radius,
+    bool include_time,
+    float scale,
+    float center_x,
+    float center_y,
+    float time_val) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_cppn_render_2d_t",
+      {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "meta", "fparams"},
+      {"images"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]);
+        uint H = uint(meta[1]);
+        uint W = uint(meta[2]);
+        uint n_in = uint(meta[3]);
+        uint n_out = uint(meta[4]);
+        uint max_n = uint(meta[5]);
+        uint max_c = uint(meta[6]);
+        int inc_r = meta[7];
+        int inc_t = meta[8];
+
+        uint hw = H * W;
+        if (tid >= P * hw) return;
+
+        uint p = tid / hw;
+        uint rem = tid % hw;
+        uint row = rem / W;
+        uint col = rem % W;
+
+        float scale = fparams[0];
+        float cx = fparams[1];
+        float cy = fparams[2];
+        float t_val = fparams[3];
+
+        float x = (W > 1) ? (cx + scale * (-1.0f + 2.0f * float(col) / float(W - 1))) : cx;
+        float y = (H > 1) ? (cy + scale * (-1.0f + 2.0f * float(row) / float(H - 1))) : cy;
+
+        float act[MAX_N];
+        uint idx = 0;
+        if (idx < n_in) act[idx++] = x;
+        if (idx < n_in) act[idx++] = y;
+        if (inc_r != 0 && idx < n_in) act[idx++] = metal::sqrt(x * x + y * y);
+        if (inc_t != 0 && idx < n_in) act[idx++] = t_val;
+        while (idx < n_in) act[idx++] = 0.0f;
+
+        uint n_total = uint(node_count[p]);
+        uint n_base = p * max_n;
+        uint e_base = p * max_c;
+
+        for (uint n = n_in; n < n_total; ++n) {
+          float sum = node_bias[n_base + n];
+          int e0 = edge_start[n_base + n];
+          int e1 = edge_end[n_base + n];
+          for (int e = e0; e < e1; ++e) {
+            sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+          }
+          int ak = node_act[n_base + n];
+          if (ak == 1) {
+            act[n] = metal::tanh(sum);
+          } else if (ak == 2) {
+            act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
+          } else if (ak == 3) {
+            act[n] = sum > 0.0f ? sum : 0.0f;
+          } else if (ak == 4) {
+            act[n] = metal::sin(3.14159265358979323846f * sum);
+          } else if (ak == 5) {
+            act[n] = metal::exp(-sum * sum);
+          } else if (ak == 6) {
+            act[n] = metal::abs(sum);
+          } else if (ak == 7) {
+            act[n] = metal::cos(3.14159265358979323846f * sum);
+          } else if (ak == 8) {
+            float sq = sum * sum;
+            act[n] = sq > 16.0f ? 16.0f : sq;
+          } else if (ak == 9) {
+            act[n] = sum > 0.0f ? 1.0f : -1.0f;
+          } else if (ak == 10) {
+            float h = 1.0f - metal::abs(sum);
+            act[n] = h > 0.0f ? h : 0.0f;
+          } else {
+            act[n] = sum;
+          }
+        }
+
+        uint out_start = n_total - n_out;
+        uint out_base = tid * n_out;
+        for (uint o = 0; o < n_out; ++o) {
+          images[out_base + o] = act[out_start + o];
+        }
+      )");
+
+  int total = popsize * height * width;
+  int bucket = pick_neat_max_n_bucket(max_nodes);
+  auto meta = mx::array(
+      {popsize,
+       height,
+       width,
+       num_inputs,
+       num_outputs,
+       max_nodes,
+       max_conns,
+       include_radius ? 1 : 0,
+       include_time ? 1 : 0},
+      mx::int32);
+  auto fparams = mx::array({scale, center_x, center_y, time_val}, mx::float32);
+  int tg = pick_threadgroup_x(total);
+  return kernel(
+      {node_bias, node_act, node_count, edge_start, edge_end, edge_src, edge_weight, meta, fparams},
+      {{popsize, height, width, num_outputs}},
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},

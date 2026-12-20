@@ -208,6 +208,15 @@ mx::array hyperneat_substrate_forward(
       return mx::abs(logits);
     case NeatActivation::Cos:
       return mx::cos(mx::array(3.14159265358979323846f, mx::float32) * logits);
+    case NeatActivation::Square:
+      return mx::minimum(mx::square(logits), mx::array(16.0f, mx::float32));
+    case NeatActivation::Step:
+      return mx::where(
+          logits > mx::array(0.0f, mx::float32),
+          mx::array(1.0f, mx::float32),
+          mx::array(-1.0f, mx::float32));
+    case NeatActivation::Hat:
+      return mx::maximum(mx::array(0.0f, mx::float32), mx::array(1.0f, mx::float32) - mx::abs(logits));
   }
   return logits;
 }

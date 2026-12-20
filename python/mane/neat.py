@@ -19,6 +19,10 @@ _ACTIVATION_MAP = {
     "gauss": _core.NeatActivation.Gaussian,
     "abs": _core.NeatActivation.Abs,
     "cos": _core.NeatActivation.Cos,
+    "square": _core.NeatActivation.Square,
+    "sq": _core.NeatActivation.Square,
+    "step": _core.NeatActivation.Step,
+    "hat": _core.NeatActivation.Hat,
 }
 
 

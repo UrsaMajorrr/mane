@@ -143,10 +143,55 @@ NeatActivation sample_hidden_activation(const NeatConfig& cfg, FastRng& rng) {
 }
 
 void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rng) {
+  // Sparse fine-tuning mode (50% of offspring when genome has >= 10 connections):
+  // tweaks 1-2 randomly chosen weights/biases gently so multi-feature CPPNs/networks
+  // can refine one feature without scrambling all previously solved features, while
+  // minimal networks (e.g. XOR) keep full multi-weight exploration.
+  if (g.connections.size() >= 10 && rng.uniform() < 0.5f) {
+    int num_tweaks = 1 + rng.randint(2);
+    for (int k = 0; k < num_tweaks; ++k) {
+      if (rng.uniform() < 0.75f && !g.connections.empty()) {
+        auto& c = g.connections[static_cast<size_t>(rng.randint(static_cast<int>(g.connections.size())))];
+        float scale = (rng.uniform() < 0.5f) ? (cfg.weight_mutate_power * 0.25f) : cfg.weight_mutate_power;
+        c.weight = clampf(c.weight + rng.normal(scale), -cfg.weight_clamp, cfg.weight_clamp);
+      } else {
+        // Pick a non-input node bias
+        int non_in = 0;
+        for (const auto& n : g.nodes) {
+          if (n.type != NeatNodeType::Input) ++non_in;
+        }
+        if (non_in > 0) {
+          int target = rng.randint(non_in);
+          for (auto& n : g.nodes) {
+            if (n.type == NeatNodeType::Input) continue;
+            if (target-- == 0) {
+              float scale = (rng.uniform() < 0.5f) ? (cfg.bias_mutate_power * 0.25f) : cfg.bias_mutate_power;
+              n.bias = clampf(n.bias + rng.normal(scale), -cfg.bias_clamp, cfg.bias_clamp);
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (cfg.activation_mutate_rate > 0.0f && !cfg.allowed_hidden_activations.empty()) {
+      for (auto& n : g.nodes) {
+        if (n.type == NeatNodeType::Hidden && rng.uniform() < cfg.activation_mutate_rate * 0.25f) {
+          n.activation = sample_hidden_activation(cfg, rng);
+        }
+      }
+    }
+    return;
+  }
+
+  bool multi_scale = (g.connections.size() >= 10);
   for (auto& c : g.connections) {
     if (rng.uniform() < cfg.weight_mutate_rate) {
       if (rng.uniform() < cfg.weight_perturb_rate) {
-        c.weight += rng.normal(cfg.weight_mutate_power);
+        // Multi-scale perturbation for larger networks/CPPNs; full power for minimal topologies
+        float scale = (multi_scale && rng.uniform() < 0.5f)
+            ? (cfg.weight_mutate_power * 0.25f)
+            : cfg.weight_mutate_power;
+        c.weight += rng.normal(scale);
       } else {
         c.weight = rng.normal(cfg.weight_init_std);
       }
@@ -157,7 +202,10 @@ void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rn
     if (n.type == NeatNodeType::Input) continue;
     if (rng.uniform() < cfg.bias_mutate_rate) {
       if (rng.uniform() < cfg.weight_perturb_rate) {
-        n.bias += rng.normal(cfg.bias_mutate_power);
+        float scale = (multi_scale && rng.uniform() < 0.5f)
+            ? (cfg.bias_mutate_power * 0.25f)
+            : cfg.bias_mutate_power;
+        n.bias += rng.normal(scale);
       } else {
         n.bias = rng.normal(cfg.weight_init_std * 0.5f);
       }
@@ -193,10 +241,13 @@ void mutate_add_connection(NeatGenome& g, NeatState& st, const NeatConfig& cfg, 
     if (is_reachable(g, v, u)) continue;
 
     int32_t innov = get_or_create_innovation(st, u, v);
+    float conn_std = cfg.allowed_hidden_activations.empty()
+        ? cfg.weight_init_std
+        : (cfg.weight_init_std * 0.35f);
     g.connections.push_back(NeatConnGene{
         u,
         v,
-        clampf(rng.normal(cfg.weight_init_std), -cfg.weight_clamp, cfg.weight_clamp),
+        clampf(rng.normal(conn_std), -cfg.weight_clamp, cfg.weight_clamp),
         true,
         innov});
     sort_connections(g);
@@ -215,11 +266,24 @@ void mutate_add_node(NeatGenome& g, NeatState& st, const NeatConfig& cfg, FastRn
   if (enabled_indices.empty()) return;
 
   size_t pick = enabled_indices[static_cast<size_t>(rng.randint(static_cast<int>(enabled_indices.size())))];
-  g.connections[pick].enabled = false;
   int32_t in_node = g.connections[pick].in_node;
   int32_t out_node = g.connections[pick].out_node;
   float old_weight = g.connections[pick].weight;
   int32_t split_innov = g.connections[pick].innovation;
+
+  NeatActivation new_act = sample_hidden_activation(cfg, rng);
+  bool non_monotonic =
+      (new_act == NeatActivation::Sin || new_act == NeatActivation::Gaussian ||
+       new_act == NeatActivation::Abs || new_act == NeatActivation::Cos ||
+       new_act == NeatActivation::Square || new_act == NeatActivation::Step ||
+       new_act == NeatActivation::Hat);
+
+  // For monotonic activations, classic NEAT edge split preserves behavior.
+  // For non-monotonic CPPN basis functions, keep the bypassed edge enabled (residual path)
+  // and initialize the new branch softly so structural additions don't destroy prior progress.
+  if (!non_monotonic) {
+    g.connections[pick].enabled = false;
+  }
 
   // Reuse node id if the exact same connection innovation was already split (and not yet in g)
   int32_t new_id = -1;
@@ -233,14 +297,16 @@ void mutate_add_node(NeatGenome& g, NeatState& st, const NeatConfig& cfg, FastRn
     }
   }
 
-  g.nodes.push_back(
-      NeatNodeGene{new_id, NeatNodeType::Hidden, 0.0f, sample_hidden_activation(cfg, rng)});
+  float init_bias = non_monotonic ? clampf(rng.normal(0.5f), -cfg.bias_clamp, cfg.bias_clamp) : 0.0f;
+  g.nodes.push_back(NeatNodeGene{new_id, NeatNodeType::Hidden, init_bias, new_act});
 
   int32_t innov1 = get_or_create_innovation(st, in_node, new_id);
   int32_t innov2 = get_or_create_innovation(st, new_id, out_node);
 
-  g.connections.push_back(NeatConnGene{in_node, new_id, 1.0f, true, innov1});
-  g.connections.push_back(NeatConnGene{new_id, out_node, old_weight, true, innov2});
+  float w1 = non_monotonic ? clampf(rng.normal(1.0f), -cfg.weight_clamp, cfg.weight_clamp) : 1.0f;
+  float w2 = non_monotonic ? clampf(rng.normal(0.25f), -cfg.weight_clamp, cfg.weight_clamp) : old_weight;
+  g.connections.push_back(NeatConnGene{in_node, new_id, w1, true, innov1});
+  g.connections.push_back(NeatConnGene{new_id, out_node, w2, true, innov2});
   sort_connections(g);
 }
 
@@ -328,6 +394,14 @@ float apply_activation_cpu(float x, NeatActivation act) {
       return std::abs(x);
     case NeatActivation::Cos:
       return std::cos(kPi * x);
+    case NeatActivation::Square: {
+      float sq = x * x;
+      return sq > 16.0f ? 16.0f : sq;
+    }
+    case NeatActivation::Step:
+      return x > 0.0f ? 1.0f : -1.0f;
+    case NeatActivation::Hat:
+      return std::max(0.0f, 1.0f - std::abs(x));
   }
   return x;
 }
@@ -733,8 +807,8 @@ void neat_tell_inplace(
       global_species_best = sp_max;
       global_best_species_idx = static_cast<int>(s);
     }
-    int rep_idx = sp.member_indices[static_cast<size_t>(rng.randint(static_cast<int>(sp.member_indices.size())))];
-    sp.representative = pop[static_cast<size_t>(rep_idx)];
+    // Keep species champion as representative for stable speciation boundaries
+    sp.representative = pop[static_cast<size_t>(sp.member_indices.front())];
   }
 
   // 4. Explicit fitness sharing (shifted positive to support negative fitnesses cleanly!)
@@ -796,12 +870,21 @@ void neat_tell_inplace(
         static_cast<int>(std::ceil(config.survival_threshold * static_cast<float>(sp.member_indices.size()))));
     pool_size = std::min(pool_size, static_cast<int>(sp.member_indices.size()));
 
+    auto pick_parent = [&]() -> int {
+      int a = rng.randint(pool_size);
+      if (pool_size > 1) {
+        int b = rng.randint(pool_size);
+        if (b < a) a = b;  // member_indices is sorted descending by fitness => smaller index is fitter
+      }
+      return sp.member_indices[static_cast<size_t>(a)];
+    };
+
     for (int c = elites; c < count; ++c) {
-      int idx1 = sp.member_indices[static_cast<size_t>(rng.randint(pool_size))];
+      int idx1 = pick_parent();
       const auto& p1 = pop[static_cast<size_t>(idx1)];
       NeatGenome child;
       if (pool_size > 1 && rng.uniform() < config.crossover_rate) {
-        int idx2 = sp.member_indices[static_cast<size_t>(rng.randint(pool_size))];
+        int idx2 = pick_parent();
         child = crossover(p1, f_ptr[idx1], pop[static_cast<size_t>(idx2)], f_ptr[idx2], config, rng);
       } else {
         child = p1;

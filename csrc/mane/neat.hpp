@@ -26,6 +26,9 @@ enum class NeatActivation : int32_t {
   Gaussian = 5,  // CPPN radial/symmetric basis: exp(-x^2)
   Abs = 6,       // CPPN bilateral symmetry basis: |x|
   Cos = 7,       // CPPN shifted periodic basis: cos(pi * x)
+  Square = 8,    // CPPN parabolic basis: clamp(x^2, 0, 16)
+  Step = 9,      // CPPN crisp edge basis: x > 0 ? 1 : -1
+  Hat = 10,      // CPPN localized triangle band: max(0, 1 - |x|)
 };
 
 struct NeatNodeGene {

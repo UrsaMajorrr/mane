@@ -5,6 +5,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "mane/benchmarks.hpp"
+#include "mane/cppn.hpp"
 #include "mane/hyperneat.hpp"
 #include "mane/neat.hpp"
 #include "mane/strategies.hpp"
@@ -373,7 +374,10 @@ NB_MODULE(_core, m) {
       .value("Sin", mane::NeatActivation::Sin)
       .value("Gaussian", mane::NeatActivation::Gaussian)
       .value("Abs", mane::NeatActivation::Abs)
-      .value("Cos", mane::NeatActivation::Cos);
+      .value("Cos", mane::NeatActivation::Cos)
+      .value("Square", mane::NeatActivation::Square)
+      .value("Step", mane::NeatActivation::Step)
+      .value("Hat", mane::NeatActivation::Hat);
 
   nb::class_<mane::NeatNodeGene>(m, "NeatNodeGene")
       .def(nb::init<>())
@@ -532,4 +536,31 @@ NB_MODULE(_core, m) {
       nb::arg("x"),
       nb::arg("layer_sizes"),
       nb::arg("output_activation") = mane::NeatActivation::Identity);
+
+  // --------------------------------------------------------------------------
+  // Standalone CPPN (2D Pattern Rendering & Spatial Coordinate Grids)
+  // --------------------------------------------------------------------------
+  m.def(
+      "cppn_make_grid_2d",
+      &mane::cppn_make_grid_2d,
+      nb::arg("height"),
+      nb::arg("width"),
+      nb::arg("include_radius") = true,
+      nb::arg("include_time") = false,
+      nb::arg("scale") = 1.0f,
+      nb::arg("center_x") = 0.0f,
+      nb::arg("center_y") = 0.0f,
+      nb::arg("time_val") = 0.0f);
+  m.def(
+      "cppn_render_2d",
+      &mane::cppn_render_2d,
+      nb::arg("batch"),
+      nb::arg("height"),
+      nb::arg("width"),
+      nb::arg("include_radius") = true,
+      nb::arg("include_time") = false,
+      nb::arg("scale") = 1.0f,
+      nb::arg("center_x") = 0.0f,
+      nb::arg("center_y") = 0.0f,
+      nb::arg("time_val") = 0.0f);
 }
