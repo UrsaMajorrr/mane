@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import time
 from pathlib import Path
 
@@ -40,7 +41,7 @@ def main():
         default=Path("assets/cppn_evolution.gif"),
         help="Output animation path (.gif or .mp4)",
     )
-    parser.add_argument("--gens", type=int, default=1000, help="Number of generations")
+    parser.add_argument("--gens", type=int, default=3500, help="Number of generations")
     args = parser.parse_args()
 
     print(f"Device: {mx.default_device()}")
@@ -48,24 +49,30 @@ def main():
     target_train = make_geometric_emblem(train_size)
     target_hires = make_geometric_emblem(192)
 
+    base_power = 0.35
     cppn = mane.CPPN(
         channels=3,
-        popsize=256,
+        popsize=384,
         include_radius=True,
         output_activation="sigmoid",
-        add_node_rate=0.08,
+        allowed_activations=("sin", "cos", "gaussian", "abs", "tanh", "square", "hat", "identity"),
+        max_nodes=80,
+        max_conns=384,
+        add_node_rate=0.07,
         add_conn_rate=0.14,
-        weight_mutate_rate=0.45,
-        weight_perturb_rate=0.96,
-        bias_mutate_rate=0.45,
-        weight_mutate_power=0.35,
-        bias_mutate_power=0.35,
-        weight_clamp=14.0,
-        bias_clamp=14.0,
-        activation_mutate_rate=0.15,
-        crossover_rate=0.5,
-        target_species=10,
+        weight_mutate_rate=0.40,
+        weight_perturb_rate=0.97,
+        bias_mutate_rate=0.40,
+        weight_mutate_power=base_power,
+        bias_mutate_power=base_power,
+        weight_clamp=16.0,
+        bias_clamp=16.0,
+        activation_mutate_rate=0.12,
+        crossover_rate=0.45,
+        target_species=12,
+        compat_threshold=1.5,
         compat_step=0.1,
+        max_stagnation=80,
         seed=13,
     )
 
@@ -75,31 +82,48 @@ def main():
     genomes = []
     fitnesses = []
     gen_numbers = []
-    stride = max(1, args.gens // 48)
+    # Logarithmic + uniform frame sampling so early structural breakthroughs and late polish are both clear
+    sample_gens = sorted(
+        {1, 2, 4, 8, 15, 25, 40, 60, 90, 130, 180, 250}
+        | set(range(350, args.gens + 1, max(1, (args.gens - 350) // 36)))
+        | {args.gens}
+    )
+    sample_set = {g for g in sample_gens if 1 <= g <= args.gens}
     t0 = time.perf_counter()
 
     for gen in range(1, args.gens + 1):
+        # Pure NEAT cosine annealing of mutation power & late structural rate for fine convergence
+        frac = gen / args.gens
+        p_scale = 0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * frac))
+        cppn.config.weight_mutate_power = base_power * p_scale
+        cppn.config.bias_mutate_power = base_power * p_scale
+        if frac > 0.75:
+            cppn.config.add_node_rate = 0.02
+            cppn.config.add_conn_rate = 0.06
+            cppn.config.activation_mutate_rate = 0.03
+
         batch = cppn.ask()
-        imgs = cppn.render(batch, train_size, train_size)  # (256, 40, 40, 3) on Metal GPU
+        imgs = cppn.render(batch, train_size, train_size)  # (384, 40, 40, 3) on Metal GPU
         mse = mx.mean(mx.square(imgs - target_train[None, :, :, :]), axis=(1, 2, 3))
         # Inverse-MSE fitness gives sharp selection pressure as error shrinks!
-        fit = 1.0 / (mse + 1e-3)
+        fit = 1.0 / (mse + 1e-4)
         cppn.tell(fit)
 
         b = cppn.best_genome
-        best_psnr = 10.0 * float(np.log10(max(1.0, cppn.best_fitness)))
-        if gen == 1 or gen % stride == 0 or gen == args.gens:
+        best_mse = max(1e-7, (1.0 / cppn.best_fitness) - 1e-4)
+        best_psnr = -10.0 * math.log10(best_mse)
+        if gen in sample_set:
             genomes.append(b)
             fitnesses.append(best_psnr)
             gen_numbers.append(gen)
-        if gen == 1 or gen % 100 == 0 or gen == args.gens:
+        if gen == 1 or gen % 500 == 0 or gen == args.gens:
             print(
-                f"  Gen {gen:3d} | PSNR={best_psnr:5.2f} dB (fit={cppn.best_fitness:6.1f}) | "
-                f"species={cppn.num_species:2d} | CPPN(H={b.num_hidden}, E={b.num_enabled_connections})"
+                f"  Gen {gen:4d} | PSNR={best_psnr:5.2f} dB (MSE={best_mse:.5f}) | "
+                f"species={cppn.num_species:2d} | CPPN(H={b.num_hidden:2d}, E={b.num_enabled_connections:3d})"
             )
 
     dt = time.perf_counter() - t0
-    px_per_sec = (args.gens * 256 * train_size * train_size) / dt
+    px_per_sec = (args.gens * 384 * train_size * train_size) / dt
     print(f"Evolved {args.gens} gens in {dt:.2f}s ({px_per_sec / 1e6:.1f}M pixels/sec)")
 
     # Benchmark infinite-resolution 1024x1024 (1.05M pixel) render of the evolved CPPN!

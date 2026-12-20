@@ -144,15 +144,22 @@ NeatActivation sample_hidden_activation(const NeatConfig& cfg, FastRng& rng) {
 
 void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rng) {
   // Sparse fine-tuning mode (50% of offspring when genome has >= 10 connections):
-  // tweaks 1-2 randomly chosen weights/biases gently so multi-feature CPPNs/networks
-  // can refine one feature without scrambling all previously solved features, while
-  // minimal networks (e.g. XOR) keep full multi-weight exploration.
-  if (g.connections.size() >= 10 && rng.uniform() < 0.5f) {
-    int num_tweaks = 1 + rng.randint(2);
+  // tweaks 1-4 randomly chosen weights/biases at log-spaced scales (ultra-fine / fine / normal)
+  // so multi-feature CPPNs/networks can dial weights in tightly without scrambling solved features,
+  // while minimal networks (e.g. XOR) keep full multi-weight exploration.
+  auto sample_multiscale = [&](float base_power) -> float {
+    float u = rng.uniform();
+    if (u < 0.35f) return base_power * 0.05f;
+    if (u < 0.70f) return base_power * 0.25f;
+    return base_power;
+  };
+
+  if (g.connections.size() >= 10 && rng.uniform() < 0.55f) {
+    int num_tweaks = (rng.uniform() < 0.6f) ? (1 + rng.randint(2)) : (2 + rng.randint(3));
     for (int k = 0; k < num_tweaks; ++k) {
       if (rng.uniform() < 0.75f && !g.connections.empty()) {
         auto& c = g.connections[static_cast<size_t>(rng.randint(static_cast<int>(g.connections.size())))];
-        float scale = (rng.uniform() < 0.5f) ? (cfg.weight_mutate_power * 0.25f) : cfg.weight_mutate_power;
+        float scale = sample_multiscale(cfg.weight_mutate_power);
         c.weight = clampf(c.weight + rng.normal(scale), -cfg.weight_clamp, cfg.weight_clamp);
       } else {
         // Pick a non-input node bias
@@ -165,7 +172,7 @@ void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rn
           for (auto& n : g.nodes) {
             if (n.type == NeatNodeType::Input) continue;
             if (target-- == 0) {
-              float scale = (rng.uniform() < 0.5f) ? (cfg.bias_mutate_power * 0.25f) : cfg.bias_mutate_power;
+              float scale = sample_multiscale(cfg.bias_mutate_power);
               n.bias = clampf(n.bias + rng.normal(scale), -cfg.bias_clamp, cfg.bias_clamp);
               break;
             }

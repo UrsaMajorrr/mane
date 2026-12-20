@@ -636,12 +636,18 @@ def _neat_node_positions(genome: _core.NeatGenome) -> dict[int, tuple[float, flo
 
     pos: dict[int, tuple[float, float]] = {}
     denom = float(max(1, out_layer))
+    stagger = out_layer > 6
     for d, nids in layers.items():
         nids.sort()
         x = d / denom
         k = len(nids)
+        is_hidden_col = 0 < d < out_layer
         for idx, nid in enumerate(nids):
-            y = 0.5 if k == 1 else (0.12 + 0.76 * (1.0 - idx / float(k - 1)))
+            if k == 1:
+                y = 0.5 + ((0.09 if (d % 2 == 1) else -0.09) if (stagger and is_hidden_col) else 0.0)
+            else:
+                lo, hi = (0.20, 0.80) if (stagger and is_hidden_col and d % 2 == 1) else (0.10, 0.90)
+                y = lo + (hi - lo) * (1.0 - idx / float(k - 1))
             pos[nid] = (x, y)
     return pos
 
@@ -1300,6 +1306,10 @@ def animate_cppn_evolution(
             alpha = min(0.95, 0.35 + abs(c.weight) * 0.18)
             ax_net.plot([x0, x1], [y0, y1], color=color, lw=lw, alpha=alpha, zorder=2)
 
+        n_hid = g.num_hidden
+        node_s = max(175.0, 330.0 - max(0, n_hid - 14) * 4.5)
+        halo_s = node_s * 1.75
+        font_s = max(5.6, 7.0 - max(0, n_hid - 14) * 0.045)
         in_idx = 0
         out_idx = 0
         for n in sorted(g.nodes, key=lambda nd: nd.id):
@@ -1318,17 +1328,17 @@ def animate_cppn_evolution(
             else:
                 lbl, color = _ACT_SHORT.get(n.activation, ("h", "#a78bfa"))
             if is_new:
-                ax_net.scatter([x], [y], s=580, color=gold, alpha=0.35, zorder=3)
+                ax_net.scatter([x], [y], s=halo_s, color=gold, alpha=0.35, zorder=3)
             ax_net.scatter(
                 [x],
                 [y],
-                s=330,
+                s=node_s,
                 color=color,
                 edgecolors=gold if is_new else "#0b1120",
-                linewidths=2.0 if is_new else 1.3,
+                linewidths=1.8 if is_new else 1.1,
                 zorder=4,
             )
-            ax_net.text(x, y, lbl, color="#0b1120", fontsize=7.0, fontweight="bold", ha="center", va="center", zorder=5)
+            ax_net.text(x, y, lbl, color="#0b1120", fontsize=font_s, fontweight="bold", ha="center", va="center", zorder=5)
 
         # --- Panel 2: High-Res Metal Rendered Pattern ---
         ax_img.clear()
