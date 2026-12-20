@@ -449,7 +449,10 @@ NB_MODULE(_core, m) {
 
   nb::class_<mane::NeatState>(m, "NeatState")
       .def_ro("population", &mane::NeatState::population)
-      .def_ro("best_genome", &mane::NeatState::best_genome)
+      .def_prop_ro(
+          "best_genome",
+          [](const mane::NeatState& s) { return s.best_genome; },
+          nb::rv_policy::copy)
       .def_ro("best_fitness", &mane::NeatState::best_fitness)
       .def_ro("generation", &mane::NeatState::generation)
       .def_ro("compat_threshold", &mane::NeatState::compat_threshold)

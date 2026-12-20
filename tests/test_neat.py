@@ -133,6 +133,9 @@ def test_neat_determinism_and_viz(tmp_path):
         fits.append(n1.best_fitness)
 
     assert n1.best_fitness == pytest.approx(n2.best_fitness, abs=1e-6)
+    # Regression check: saved best_genome snapshots must be independent copies (not aliased to latest)
+    assert genomes[0].fitness == pytest.approx(fits[0], abs=1e-6)
+    assert genomes[-1].fitness == pytest.approx(fits[-1], abs=1e-6)
     out = viz.animate_neat_evolution(
         genomes, fits, tmp_path / "neat.gif", input_labels=["x1", "x2"], output_labels=["xor"], dpi=72
     )

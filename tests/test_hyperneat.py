@@ -140,3 +140,33 @@ def test_hyperneat_solves_cartpole():
             break
 
     assert solved, f"HyperNEAT failed to solve CartPole (best={hn.best_fitness})"
+
+
+def test_animate_hyperneat_evolution(tmp_path):
+    sub = mane.Substrate.grid_2d([(4, 4), (4, 4)], weight_threshold=0.2, weight_scale=2.0)
+    hn = mane.HyperNEAT(sub, popsize=16, add_node_rate=0.2, seed=3)
+    genomes, fits = [], []
+    x = mx.ones((2, 16), dtype=mx.float32)
+    for _ in range(5):
+        p = hn.ask()
+        out = hn.forward(p, x)
+        fit = -mx.mean(mx.square(out), axis=(1, 2))
+        hn.tell(fit)
+        genomes.append(hn.best_genome)
+        fits.append(hn.best_fitness)
+
+    probe = mx.zeros((16,), dtype=mx.float32)
+    gif = mane.viz.animate_hyperneat_evolution(
+        genomes,
+        fits,
+        hn.cppn.config,
+        sub,
+        probe,
+        (4, 4),
+        tmp_path / "hyperneat.gif",
+        target_box=(2, 2, 0),
+        hold_end_frames=1,
+        dpi=72,
+    )
+    assert gif.exists()
+    assert gif.stat().st_size > 1024

@@ -945,12 +945,240 @@ def animate_neat_decision_evolution(
         plt.close(fig)
 
 
+_ACT_SHORT = {
+    _core.NeatActivation.Identity: ("id", "#94a3b8"),
+    _core.NeatActivation.Tanh: ("tanh", "#a78bfa"),
+    _core.NeatActivation.Sigmoid: ("sig", "#60a5fa"),
+    _core.NeatActivation.ReLU: ("relu", "#38bdf8"),
+    _core.NeatActivation.Sin: ("sin", "#34d399"),
+    _core.NeatActivation.Gaussian: ("gaus", "#f472b6"),
+    _core.NeatActivation.Abs: ("abs", "#fb923c"),
+    _core.NeatActivation.Cos: ("cos", "#2dd4bf"),
+}
+
+
+def animate_hyperneat_evolution(
+    genomes: Sequence[_core.NeatGenome],
+    fitnesses: Sequence[float],
+    cppn_config: _core.NeatConfig,
+    substrate: Any,
+    probe_input: mx.array,
+    probe_grid_shape: tuple[int, int],
+    output_path: str | Path,
+    *,
+    target_box: tuple[int, int, int] | None = None,
+    distractor_box: tuple[int, int, int] | None = None,
+    input_labels: Sequence[str] = ("x1", "y1", "x2", "y2", "d"),
+    output_labels: Sequence[str] = ("w",),
+    title: str = "MANE — HyperNEAT CPPN, Receptive Field & Zero-Shot Substrate",
+    fps: int = 8,
+    dpi: int = 110,
+    hold_end_frames: int = 14,
+) -> Path:
+    """Render a 3-panel HyperNEAT animation:
+    1) Compact evolving CPPN with activation-colored hidden nodes.
+    2) Decoded 2D receptive field (incoming weights to center output neuron).
+    3) Live substrate activation heatmap on a visual probe (e.g. 16x16 zero-shot!).
+    """
+    plt, animation, patches, np = _require_viz_deps()
+
+    if not genomes:
+        raise ValueError("genomes must not be empty")
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+
+    raw_sub = substrate._raw if hasattr(substrate, "_raw") else substrate
+    gh, gw = probe_grid_shape
+    n_in = gh * gw
+
+    # Decode EVERY generation's CPPN over the probe substrate in ONE Metal dispatch!
+    cppn_batch = _core.neat_compile_batch(list(genomes), cppn_config)
+    decoded_params = _core.hyperneat_decode(cppn_batch, raw_sub)  # (G, num_params)
+    probe_x = mx.reshape(probe_input.astype(mx.float32), (1, n_in))
+    probe_out = _core.hyperneat_substrate_forward(
+        decoded_params, probe_x, list(raw_sub.layer_sizes), _core.NeatActivation.Identity
+    )  # (G, 1, n_out)
+    mx.eval(decoded_params, probe_out)
+
+    params_np = np.asarray(decoded_params, dtype=np.float32)
+    out_np = np.asarray(probe_out[:, 0, :], dtype=np.float32)
+    fit_arr = np.asarray(fitnesses, dtype=np.float32)
+
+    # Extract layer-0 weight matrix W_0 (G, n_in, n_next) and center neuron's receptive field
+    n_next = int(raw_sub.layer_sizes[1])
+    w0_all = params_np[:, : n_in * n_next].reshape(len(genomes), n_in, n_next)
+    center_neuron = (gh // 2) * gw + (gw // 2) if n_next == n_in else (n_next // 2)
+    rf_all = w0_all[:, :, center_neuron].reshape(len(genomes), gh, gw)
+    rf_vlim = max(0.5, float(np.percentile(np.abs(rf_all), 98)))
+
+    total = len(genomes)
+    frame_indices = list(range(total)) + [total - 1] * max(0, hold_end_frames)
+
+    first_seen: dict[int, int] = {}
+    for g_idx, g in enumerate(genomes):
+        for n in g.nodes:
+            if n.id not in first_seen:
+                first_seen[n.id] = g_idx
+
+    fig, (ax_cppn, ax_rf, ax_pred) = plt.subplots(
+        1, 3, figsize=(15.0, 5.1), gridspec_kw={"width_ratios": [1.35, 1.0, 1.0]}, facecolor=bg
+    )
+    fig.subplots_adjust(left=0.03, right=0.97, top=0.83, bottom=0.11, wspace=0.20)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.955)
+
+    def _draw_frame(idx: int):
+        g = genomes[idx]
+
+        # --- Panel 1: Compact CPPN with geometric activation badges ---
+        ax_cppn.clear()
+        ax_cppn.set_facecolor(panel_bg)
+        ax_cppn.set_xlim(-0.14, 1.14)
+        ax_cppn.set_ylim(-0.06, 1.06)
+        ax_cppn.axis("off")
+        ax_cppn.set_title(
+            f"CPPN Genome — Gen {idx + 1}/{total}  (H={g.num_hidden}, E={g.num_enabled_connections}, fit={fit_arr[idx]:+.3f})",
+            color=fg,
+            fontsize=9.8,
+            pad=8,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_cppn.plot([x0, x1], [y0, y1], color="#475569", lw=0.75, ls=":", alpha=0.35, zorder=1)
+                continue
+            color = emerald if c.weight >= 0.0 else coral
+            lw = 0.85 + min(3.2, abs(c.weight) * 0.55)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.18)
+            ax_cppn.plot([x0, x1], [y0, y1], color=color, lw=lw, alpha=alpha, zorder=2)
+
+        in_idx = 0
+        out_idx = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            is_new = n.type == _core.NeatNodeType.Hidden and (idx - first_seen.get(n.id, 0) <= 2)
+            if n.type == _core.NeatNodeType.Input:
+                color = cyan
+                lbl = input_labels[in_idx] if in_idx < len(input_labels) else f"I{in_idx}"
+                in_idx += 1
+            elif n.type == _core.NeatNodeType.Output:
+                color = gold
+                lbl = output_labels[out_idx] if out_idx < len(output_labels) else f"O{out_idx}"
+                out_idx += 1
+            else:
+                lbl, color = _ACT_SHORT.get(n.activation, ("h", "#a78bfa"))
+            if is_new:
+                ax_cppn.scatter([x], [y], s=600, color=gold, alpha=0.35, zorder=3)
+            ax_cppn.scatter(
+                [x],
+                [y],
+                s=340,
+                color=color,
+                edgecolors=gold if is_new else "#0b1120",
+                linewidths=2.0 if is_new else 1.3,
+                zorder=4,
+            )
+            ax_cppn.text(x, y, lbl, color="#0b1120", fontsize=7.0, fontweight="bold", ha="center", va="center", zorder=5)
+
+        # --- Panel 2: Decoded 2D Receptive Field Kernel ---
+        ax_rf.clear()
+        ax_rf.set_facecolor(panel_bg)
+        rf = rf_all[idx]
+        vlim = max(0.25, float(np.max(np.abs(rf))))
+        ax_rf.imshow(rf, cmap="coolwarm", vmin=-vlim, vmax=vlim, origin="upper", interpolation="nearest")
+        ax_rf.scatter([gw // 2], [gh // 2], marker="+", s=90, color="#ffffff", linewidths=1.5, zorder=5)
+        nnz_pct = 100.0 * float(np.mean(np.abs(w0_all[idx]) > 1e-6))
+        ax_rf.set_title(
+            f"Decoded {gh}×{gw} Receptive Field ({nnz_pct:.0f}% dense)",
+            color=fg,
+            fontsize=9.8,
+            pad=8,
+        )
+        ax_rf.set_xticks([])
+        ax_rf.set_yticks([])
+        for spine in ax_rf.spines.values():
+            spine.set_color("#334155")
+
+        # --- Panel 3: Live Substrate Output on Probe Grid ---
+        ax_pred.clear()
+        ax_pred.set_facecolor(panel_bg)
+        pred_map = out_np[idx].reshape(gh, gw)
+        ax_pred.imshow(pred_map, cmap="magma", origin="upper", interpolation="nearest")
+
+        if distractor_box is not None:
+            dy, dx, dr = distractor_box
+            rect_d = patches.Rectangle(
+                (dx - dr - 0.5, dy - dr - 0.5),
+                2 * dr + 1,
+                2 * dr + 1,
+                fill=False,
+                edgecolor=cyan,
+                lw=1.8,
+                ls="--",
+                zorder=6,
+            )
+            ax_pred.add_patch(rect_d)
+
+        if target_box is not None:
+            ty, tx, tr = target_box
+            rect_t = patches.Rectangle(
+                (tx - tr - 0.5, ty - tr - 0.5),
+                2 * tr + 1,
+                2 * tr + 1,
+                fill=False,
+                edgecolor=emerald,
+                lw=2.0,
+                zorder=6,
+            )
+            ax_pred.add_patch(rect_t)
+
+        best_flat = int(np.argmax(out_np[idx]))
+        py, px = divmod(best_flat, gw)
+        ax_pred.scatter([px], [py], marker="*", s=210, color=gold, edgecolors="#0b1120", linewidths=0.9, zorder=8)
+
+        hit = ""
+        if target_box is not None:
+            ty, tx, tr = target_box
+            inside = abs(py - ty) <= tr and abs(px - tx) <= tr
+            hit = "  [LOCKED]" if inside else "  [SEARCHING]"
+        ax_pred.set_title(
+            f"{raw_sub.num_params:,}-Weight Output ({gh}×{gw}){hit}",
+            color=emerald if "LOCKED" in hit else fg,
+            fontsize=9.8,
+            pad=8,
+        )
+        ax_pred.set_xticks([])
+        ax_pred.set_yticks([])
+        for spine in ax_pred.spines.values():
+            spine.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
     "animate_cartpole_evolution",
+    "animate_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
     "record_2d_optimization",
