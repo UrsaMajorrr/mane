@@ -20,8 +20,12 @@ enum class NeatNodeType : int32_t {
 enum class NeatActivation : int32_t {
   Identity = 0,
   Tanh = 1,
-  Sigmoid = 2,  // Classic NEAT steepened sigmoid: 1 / (1 + exp(-4.9 * x))
+  Sigmoid = 2,   // Classic NEAT steepened sigmoid: 1 / (1 + exp(-4.9 * x))
   ReLU = 3,
+  Sin = 4,       // CPPN periodic basis: sin(pi * x)
+  Gaussian = 5,  // CPPN radial/symmetric basis: exp(-x^2)
+  Abs = 6,       // CPPN bilateral symmetry basis: |x|
+  Cos = 7,       // CPPN shifted periodic basis: cos(pi * x)
 };
 
 struct NeatNodeGene {
@@ -66,6 +70,9 @@ struct NeatConfig {
 
   NeatActivation hidden_activation = NeatActivation::Tanh;
   NeatActivation output_activation = NeatActivation::Identity;
+  // Optional set of activations for CPPN-NEAT / HyperNEAT hidden nodes (empty => use hidden_activation)
+  std::vector<NeatActivation> allowed_hidden_activations;
+  float activation_mutate_rate = 0.0f;
   bool initial_full_connect = true;
 
   // Weight & bias mutation

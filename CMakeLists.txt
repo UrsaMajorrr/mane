@@ -31,6 +31,7 @@ add_library(
   csrc/mane/strategies.cpp
   csrc/mane/benchmarks.cpp
   csrc/mane/neat.cpp
+  csrc/mane/hyperneat.cpp
 )
 target_include_directories(mane_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
 target_link_libraries(mane_core PUBLIC mlx)

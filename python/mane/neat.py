@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import mlx.core as mx
 
 from mane import _core
@@ -12,6 +14,11 @@ _ACTIVATION_MAP = {
     "tanh": _core.NeatActivation.Tanh,
     "sigmoid": _core.NeatActivation.Sigmoid,
     "relu": _core.NeatActivation.ReLU,
+    "sin": _core.NeatActivation.Sin,
+    "gaussian": _core.NeatActivation.Gaussian,
+    "gauss": _core.NeatActivation.Gaussian,
+    "abs": _core.NeatActivation.Abs,
+    "cos": _core.NeatActivation.Cos,
 }
 
 
@@ -42,6 +49,8 @@ class NEAT:
         max_conns: int = 256,
         hidden_activation: str | _core.NeatActivation = "tanh",
         output_activation: str | _core.NeatActivation = "identity",
+        allowed_hidden_activations: Sequence[str | _core.NeatActivation] | None = None,
+        activation_mutate_rate: float = 0.0,
         initial_full_connect: bool = True,
         weight_init_std: float = 1.0,
         weight_mutate_rate: float = 0.8,
@@ -75,6 +84,11 @@ class NEAT:
         cfg.max_conns = max_conns
         cfg.hidden_activation = _parse_activation(hidden_activation)
         cfg.output_activation = _parse_activation(output_activation)
+        if allowed_hidden_activations is not None:
+            cfg.allowed_hidden_activations = [
+                _parse_activation(a) for a in allowed_hidden_activations
+            ]
+        cfg.activation_mutate_rate = activation_mutate_rate
         cfg.initial_full_connect = initial_full_connect
         cfg.weight_init_std = weight_init_std
         cfg.weight_mutate_rate = weight_mutate_rate

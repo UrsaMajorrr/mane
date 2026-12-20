@@ -714,6 +714,14 @@ inline mx::array fused_neat_forward(
             act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
           } else if (ak == 3) {
             act[n] = sum > 0.0f ? sum : 0.0f;
+          } else if (ak == 4) {
+            act[n] = metal::sin(3.14159265358979323846f * sum);
+          } else if (ak == 5) {
+            act[n] = metal::exp(-sum * sum);
+          } else if (ak == 6) {
+            act[n] = metal::abs(sum);
+          } else if (ak == 7) {
+            act[n] = metal::cos(3.14159265358979323846f * sum);
           } else {
             act[n] = sum;
           }
@@ -843,6 +851,14 @@ inline mx::array fused_neat_cartpole_rollout(
                 act[n] = 1.0f / (1.0f + metal::fast::exp(-4.9f * sum));
               } else if (ak == 3) {
                 act[n] = sum > 0.0f ? sum : 0.0f;
+              } else if (ak == 4) {
+                act[n] = metal::fast::sin(3.14159265358979323846f * sum);
+              } else if (ak == 5) {
+                act[n] = metal::fast::exp(-sum * sum);
+              } else if (ak == 6) {
+                act[n] = metal::abs(sum);
+              } else if (ak == 7) {
+                act[n] = metal::fast::cos(3.14159265358979323846f * sum);
               } else {
                 act[n] = sum;
               }
@@ -880,6 +896,157 @@ inline mx::array fused_neat_cartpole_rollout(
   return kernel(
       {node_bias, node_act, node_count, edge_start, edge_end, edge_src, edge_weight, init_obs, meta},
       {{popsize, num_episodes}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {{"MAX_N", bucket}},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// ============================================================================
+// Single-dispatch fused Metal HyperNEAT CPPN-to-Substrate decoder:
+//   Evaluates all (P, Q) CPPN substrate queries + continuous weight expression
+//   thresholding (or LEO gating) + bias scaling in ONE GPU kernel launch,
+//   outputting a flat (P, num_params) MLP parameter tensor ready for
+//   batched_mlp_forward or cartpole_rollout_mlp!
+// ============================================================================
+inline mx::array fused_hyperneat_decode(
+    const mx::array& node_bias,
+    const mx::array& node_act,
+    const mx::array& node_count,
+    const mx::array& edge_start,
+    const mx::array& edge_end,
+    const mx::array& edge_src,
+    const mx::array& edge_weight,
+    const mx::array& queries,
+    const mx::array& is_bias,
+    int popsize,
+    int num_queries,
+    int cppn_inputs,
+    int cppn_outputs,
+    int max_nodes,
+    int max_conns,
+    float weight_threshold,
+    float weight_scale,
+    float bias_scale,
+    bool query_bias,
+    bool use_leo) {
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_hyperneat_decode_t",
+      {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "queries", "is_bias", "meta", "hparams"},
+      {"params_out"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]);
+        uint Q = uint(meta[1]);
+        uint n_in = uint(meta[2]);
+        uint n_out = uint(meta[3]);
+        uint max_n = uint(meta[4]);
+        uint max_c = uint(meta[5]);
+        int do_bias = meta[6];
+        int leo = meta[7];
+        if (tid >= P * Q) return;
+
+        uint p = tid / Q;
+        uint q = tid % Q;
+
+        int bias_flag = is_bias[q];
+        if (bias_flag != 0 && do_bias == 0) {
+          params_out[tid] = 0.0f;
+          return;
+        }
+
+        uint n_total = uint(node_count[p]);
+        uint n_base = p * max_n;
+        uint e_base = p * max_c;
+
+        float act[MAX_N];
+        uint q_base = q * n_in;
+        for (uint i = 0; i < n_in; ++i) {
+          act[i] = queries[q_base + i];
+        }
+
+        for (uint n = n_in; n < n_total; ++n) {
+          float sum = node_bias[n_base + n];
+          int e0 = edge_start[n_base + n];
+          int e1 = edge_end[n_base + n];
+          for (int e = e0; e < e1; ++e) {
+            sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+          }
+          int ak = node_act[n_base + n];
+          if (ak == 1) {
+            act[n] = metal::tanh(sum);
+          } else if (ak == 2) {
+            act[n] = 1.0f / (1.0f + metal::exp(-4.9f * sum));
+          } else if (ak == 3) {
+            act[n] = sum > 0.0f ? sum : 0.0f;
+          } else if (ak == 4) {
+            act[n] = metal::sin(3.14159265358979323846f * sum);
+          } else if (ak == 5) {
+            act[n] = metal::exp(-sum * sum);
+          } else if (ak == 6) {
+            act[n] = metal::abs(sum);
+          } else if (ak == 7) {
+            act[n] = metal::cos(3.14159265358979323846f * sum);
+          } else {
+            act[n] = sum;
+          }
+        }
+
+        uint out_start = n_total - n_out;
+        float raw = act[out_start];
+        float tau = hparams[0];
+        float w_scale = hparams[1];
+        float b_scale = hparams[2];
+
+        if (bias_flag != 0) {
+          params_out[tid] = raw * b_scale;
+        } else if (leo != 0 && n_out >= 2) {
+          // Link Expression Output (Verbancsics & Stanley, 2011): express iff output[1] > 0
+          float gate = act[out_start + 1];
+          params_out[tid] = (gate > 0.0f) ? (raw * w_scale) : 0.0f;
+        } else {
+          // Canonical HyperNEAT continuous weight expression thresholding (Stanley et al., 2009)
+          float mag = metal::abs(raw);
+          if (mag < tau) {
+            params_out[tid] = 0.0f;
+          } else {
+            float denom = (tau < 0.9999f) ? (1.0f - tau) : 1.0f;
+            float rescaled = (mag - tau) / denom;
+            params_out[tid] = (raw >= 0.0f ? rescaled : -rescaled) * w_scale;
+          }
+        }
+      )");
+
+  int total = popsize * num_queries;
+  int bucket = pick_neat_max_n_bucket(max_nodes);
+  auto meta = mx::array(
+      {popsize,
+       num_queries,
+       cppn_inputs,
+       cppn_outputs,
+       max_nodes,
+       max_conns,
+       query_bias ? 1 : 0,
+       use_leo ? 1 : 0},
+      mx::int32);
+  auto hparams = mx::array({weight_threshold, weight_scale, bias_scale}, mx::float32);
+  int tg = pick_threadgroup_x(total);
+  return kernel(
+      {node_bias,
+       node_act,
+       node_count,
+       edge_start,
+       edge_end,
+       edge_src,
+       edge_weight,
+       queries,
+       is_bias,
+       meta,
+       hparams},
+      {{popsize, num_queries}},
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},

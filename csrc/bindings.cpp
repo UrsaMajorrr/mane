@@ -5,6 +5,7 @@
 #include <nanobind/stl/vector.h>
 
 #include "mane/benchmarks.hpp"
+#include "mane/hyperneat.hpp"
 #include "mane/neat.hpp"
 #include "mane/strategies.hpp"
 
@@ -368,7 +369,11 @@ NB_MODULE(_core, m) {
       .value("Identity", mane::NeatActivation::Identity)
       .value("Tanh", mane::NeatActivation::Tanh)
       .value("Sigmoid", mane::NeatActivation::Sigmoid)
-      .value("ReLU", mane::NeatActivation::ReLU);
+      .value("ReLU", mane::NeatActivation::ReLU)
+      .value("Sin", mane::NeatActivation::Sin)
+      .value("Gaussian", mane::NeatActivation::Gaussian)
+      .value("Abs", mane::NeatActivation::Abs)
+      .value("Cos", mane::NeatActivation::Cos);
 
   nb::class_<mane::NeatNodeGene>(m, "NeatNodeGene")
       .def(nb::init<>())
@@ -402,6 +407,8 @@ NB_MODULE(_core, m) {
       .def_rw("max_conns", &mane::NeatConfig::max_conns)
       .def_rw("hidden_activation", &mane::NeatConfig::hidden_activation)
       .def_rw("output_activation", &mane::NeatConfig::output_activation)
+      .def_rw("allowed_hidden_activations", &mane::NeatConfig::allowed_hidden_activations)
+      .def_rw("activation_mutate_rate", &mane::NeatConfig::activation_mutate_rate)
       .def_rw("initial_full_connect", &mane::NeatConfig::initial_full_connect)
       .def_rw("weight_init_std", &mane::NeatConfig::weight_init_std)
       .def_rw("weight_mutate_rate", &mane::NeatConfig::weight_mutate_rate)
@@ -482,4 +489,44 @@ NB_MODULE(_core, m) {
       nb::arg("rng_key"),
       nb::arg("num_episodes") = 4,
       nb::arg("max_steps") = 500);
+
+  // --------------------------------------------------------------------------
+  // HyperNEAT (CPPN-Encoded Geometric Substrate NeuroEvolution)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::HyperNeatSubstrate>(m, "HyperNeatSubstrate")
+      .def_ro("layer_sizes", &mane::HyperNeatSubstrate::layer_sizes)
+      .def_ro("coord_dim", &mane::HyperNeatSubstrate::coord_dim)
+      .def_ro("cppn_input_dim", &mane::HyperNeatSubstrate::cppn_input_dim)
+      .def_ro("num_params", &mane::HyperNeatSubstrate::num_params)
+      .def_ro("include_distance", &mane::HyperNeatSubstrate::include_distance)
+      .def_ro("query_bias", &mane::HyperNeatSubstrate::query_bias)
+      .def_ro("use_leo", &mane::HyperNeatSubstrate::use_leo)
+      .def_ro("weight_threshold", &mane::HyperNeatSubstrate::weight_threshold)
+      .def_ro("weight_scale", &mane::HyperNeatSubstrate::weight_scale)
+      .def_ro("bias_scale", &mane::HyperNeatSubstrate::bias_scale)
+      .def_ro("queries", &mane::HyperNeatSubstrate::queries)
+      .def_ro("is_bias", &mane::HyperNeatSubstrate::is_bias);
+
+  m.def(
+      "hyperneat_make_substrate",
+      &mane::hyperneat_make_substrate,
+      nb::arg("layer_coords"),
+      nb::arg("include_distance") = true,
+      nb::arg("query_bias") = true,
+      nb::arg("use_leo") = false,
+      nb::arg("weight_threshold") = 0.2f,
+      nb::arg("weight_scale") = 3.0f,
+      nb::arg("bias_scale") = 1.0f);
+  m.def(
+      "hyperneat_decode",
+      &mane::hyperneat_decode,
+      nb::arg("cppn_batch"),
+      nb::arg("substrate"));
+  m.def(
+      "hyperneat_substrate_forward",
+      &mane::hyperneat_substrate_forward,
+      nb::arg("params"),
+      nb::arg("x"),
+      nb::arg("layer_sizes"),
+      nb::arg("output_activation") = mane::NeatActivation::Identity);
 }

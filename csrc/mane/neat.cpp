@@ -133,6 +133,15 @@ void sort_connections(NeatGenome& g) {
       [](const NeatConnGene& a, const NeatConnGene& b) { return a.innovation < b.innovation; });
 }
 
+NeatActivation sample_hidden_activation(const NeatConfig& cfg, FastRng& rng) {
+  if (cfg.allowed_hidden_activations.empty()) {
+    return cfg.hidden_activation;
+  }
+  size_t idx = static_cast<size_t>(
+      rng.randint(static_cast<int>(cfg.allowed_hidden_activations.size())));
+  return cfg.allowed_hidden_activations[idx];
+}
+
 void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rng) {
   for (auto& c : g.connections) {
     if (rng.uniform() < cfg.weight_mutate_rate) {
@@ -153,6 +162,10 @@ void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rn
         n.bias = rng.normal(cfg.weight_init_std * 0.5f);
       }
       n.bias = clampf(n.bias, -cfg.bias_clamp, cfg.bias_clamp);
+    }
+    if (n.type == NeatNodeType::Hidden && cfg.activation_mutate_rate > 0.0f &&
+        !cfg.allowed_hidden_activations.empty() && rng.uniform() < cfg.activation_mutate_rate) {
+      n.activation = sample_hidden_activation(cfg, rng);
     }
   }
 }
@@ -220,7 +233,8 @@ void mutate_add_node(NeatGenome& g, NeatState& st, const NeatConfig& cfg, FastRn
     }
   }
 
-  g.nodes.push_back(NeatNodeGene{new_id, NeatNodeType::Hidden, 0.0f, cfg.hidden_activation});
+  g.nodes.push_back(
+      NeatNodeGene{new_id, NeatNodeType::Hidden, 0.0f, sample_hidden_activation(cfg, rng)});
 
   int32_t innov1 = get_or_create_innovation(st, in_node, new_id);
   int32_t innov2 = get_or_create_innovation(st, new_id, out_node);
@@ -259,6 +273,7 @@ NeatGenome crossover(
     for (const auto& n2 : p2->nodes) {
       if (n2.id == n.id) {
         if (rng.uniform() < 0.5f) gene.bias = n2.bias;
+        if (n2.activation != n.activation && rng.uniform() < 0.5f) gene.activation = n2.activation;
         break;
       }
     }
@@ -295,6 +310,7 @@ NeatGenome crossover(
 }
 
 float apply_activation_cpu(float x, NeatActivation act) {
+  constexpr float kPi = 3.14159265358979323846f;
   switch (act) {
     case NeatActivation::Identity:
       return x;
@@ -304,6 +320,14 @@ float apply_activation_cpu(float x, NeatActivation act) {
       return 1.0f / (1.0f + std::exp(-4.9f * x));
     case NeatActivation::ReLU:
       return x > 0.0f ? x : 0.0f;
+    case NeatActivation::Sin:
+      return std::sin(kPi * x);
+    case NeatActivation::Gaussian:
+      return std::exp(-x * x);
+    case NeatActivation::Abs:
+      return std::abs(x);
+    case NeatActivation::Cos:
+      return std::cos(kPi * x);
   }
   return x;
 }

@@ -2,6 +2,7 @@
 
 from mane import benchmarks, functional, viz
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
+from mane.hyperneat import HyperNEAT, Substrate
 from mane.neat import NEAT
 from mane.policy import Policy
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
@@ -12,12 +13,14 @@ __all__ = [
     "__version__",
     "CartPole",
     "CMAES",
+    "HyperNEAT",
     "NEAT",
     "OpenAIES",
     "Policy",
     "SimpleGA",
     "SNES",
     "Strategy",
+    "Substrate",
     "benchmarks",
     "functional",
     "rastrigin",

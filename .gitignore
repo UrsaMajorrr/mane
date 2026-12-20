@@ -1,4 +1,5 @@
 .venv/
+.venv-bench/
 build/
 dist/
 *.egg-info/
