@@ -13,7 +13,9 @@ DEFAULT_CPPN_ACTIVATIONS: tuple[str, ...] = ("tanh", "sin", "gaussian", "abs", "
 
 
 def _linspace_1d(n: int) -> list[float]:
-    if n <= 1:
+    if n <= 0:
+        raise ValueError(f"Substrate layer dimension must be > 0, got {n}")
+    if n == 1:
         return [0.0]
     return [-1.0 + 2.0 * i / float(n - 1) for i in range(n)]
 
@@ -140,6 +142,8 @@ class HyperNEAT:
         seed: int = 0,
         **neat_kwargs,
     ) -> None:
+        if not allowed_activations:
+            raise ValueError("allowed_activations must not be empty")
         self.substrate = substrate
         cppn_outputs = 2 if substrate.use_leo else 1
         self.cppn = NEAT(

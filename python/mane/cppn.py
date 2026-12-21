@@ -58,6 +58,8 @@ class CPPN:
         seed: int = 0,
         **neat_kwargs,
     ) -> None:
+        if not allowed_activations:
+            raise ValueError("allowed_activations must not be empty")
         self.channels = channels
         self.include_radius = include_radius
         self.include_time = include_time

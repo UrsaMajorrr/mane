@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -22,6 +25,17 @@ inline int pick_threadgroup_x(int n) {
     tg >>= 1;
   }
   return std::max(1, std::min(tg, n));
+}
+
+inline int checked_total_threads(int64_t a, int64_t b, int64_t c = 1, const char* ctx = "metal_kernel") {
+  if (a <= 0 || b <= 0 || c <= 0) {
+    throw std::invalid_argument(std::string(ctx) + ": dispatch dimensions must be > 0");
+  }
+  constexpr int64_t kMax = std::numeric_limits<int>::max();
+  if (a > kMax / b || (a * b) > kMax / c) {
+    throw std::overflow_error(std::string(ctx) + ": total thread count exceeds int32 range");
+  }
+  return static_cast<int>(a * b * c);
 }
 
 // ============================================================================
@@ -493,7 +507,7 @@ inline mx::array fused_cartpole_rollout_mlp2(
         ep_returns[tid] = ret;
       )");
 
-  int total = popsize * num_episodes;
+  int total = checked_total_threads(popsize, num_episodes, 1, "fused_cartpole_rollout_mlp2");
   auto meta = mx::array({popsize, num_episodes, hidden_dim, max_steps}, mx::int32);
   int tg = pick_threadgroup_x(total);
   auto outputs = kernel(
@@ -651,6 +665,9 @@ inline mx::array fused_cma_cov_update(
 //   registers with zero spilling.
 // ============================================================================
 inline int pick_neat_max_n_bucket(int max_nodes) {
+  if (max_nodes <= 0 || max_nodes > 128) {
+    throw std::invalid_argument("NEAT Metal kernel requires 1 <= max_nodes <= 128");
+  }
   if (max_nodes <= 16) return 16;
   if (max_nodes <= 32) return 32;
   if (max_nodes <= 64) return 64;
@@ -742,7 +759,7 @@ inline mx::array fused_neat_forward(
         }
       )");
 
-  int total = popsize * batch_size;
+  int total = checked_total_threads(popsize, batch_size, 1, "fused_neat_forward");
   int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array(
       {popsize, batch_size, num_inputs, num_outputs, max_nodes, max_conns, shared_x ? 1 : 0},
@@ -817,8 +834,8 @@ inline mx::array fused_neat_cartpole_rollout(
 
         for (int t = 0; t < max_steps; ++t) {
           float logit0, logit1;
-          if (n_total == 6) {
-            // Register-only fast path for minimal 0-hidden-node topology (4 -> 2)
+          if (n_total == 6 && node_act[n_base + 4] <= 3 && node_act[n_base + 5] <= 3) {
+            // Register-only fast path for minimal 0-hidden-node topology (4 -> 2) with standard activations
             float s0 = node_bias[n_base + 4];
             for (int e = edge_start[n_base + 4]; e < edge_end[n_base + 4]; ++e) {
               int src = edge_src[e_base + e];
@@ -905,7 +922,7 @@ inline mx::array fused_neat_cartpole_rollout(
         ep_returns[tid] = ret;
       )");
 
-  int total = popsize * num_episodes;
+  int total = checked_total_threads(popsize, num_episodes, 1, "fused_neat_cartpole_rollout");
   int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array({popsize, num_episodes, max_nodes, max_conns, max_steps}, mx::int32);
   int tg = pick_threadgroup_x(total);
@@ -1044,7 +1061,7 @@ inline mx::array fused_hyperneat_decode(
         }
       )");
 
-  int total = popsize * num_queries;
+  int total = checked_total_threads(popsize, num_queries, 1, "fused_hyperneat_decode");
   int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array(
       {popsize,
@@ -1193,7 +1210,7 @@ inline mx::array fused_cppn_render_2d(
         }
       )");
 
-  int total = popsize * height * width;
+  int total = checked_total_threads(popsize, height, width, "fused_cppn_render_2d");
   int bucket = pick_neat_max_n_bucket(max_nodes);
   auto meta = mx::array(
       {popsize,

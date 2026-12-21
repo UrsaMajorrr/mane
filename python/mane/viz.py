@@ -82,6 +82,8 @@ def record_2d_optimization(
     name: str | None = None,
 ) -> OptimizationHistory2D:
     """Run ``strategy`` on a 2D ``fitness_fn`` and record full per-generation trajectories."""
+    if generations <= 0:
+        raise ValueError("generations must be > 0")
     _, _, _, np = _require_viz_deps()
 
     pops, fits, means, best_ps, best_fs, mean_fs, covs = [], [], [], [], [], [], []
@@ -180,6 +182,8 @@ def animate_2d_landscape(
 ) -> Path:
     """Render a 2-panel dark-theme animation: 2D landscape + covariance ellipse & fitness curve."""
     plt, animation, patches, np = _require_viz_deps()
+    if history.populations.shape[0] == 0:
+        raise ValueError("history must contain at least one generation")
 
     bg = "#0b1120"
     panel_bg = "#111827"
@@ -608,6 +612,7 @@ def _neat_node_positions(genome: _core.NeatGenome) -> dict[int, tuple[float, flo
     inputs = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Input])
     outputs = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Output])
     hiddens = sorted([n.id for n in genome.nodes if n.type == _core.NeatNodeType.Hidden])
+    hidden_set = set(hiddens)
 
     # Longest-path depth from inputs for hidden nodes
     depth: dict[int, int] = {nid: 0 for nid in inputs}
@@ -618,7 +623,7 @@ def _neat_node_positions(genome: _core.NeatGenome) -> dict[int, tuple[float, flo
     for _ in range(len(hiddens) + 2):
         changed = False
         for c in enabled:
-            if c.in_node in depth and c.out_node in depth and c.out_node in hiddens:
+            if c.in_node in depth and c.out_node in hidden_set:
                 if depth[c.in_node] + 1 > depth[c.out_node]:
                     depth[c.out_node] = depth[c.in_node] + 1
                     changed = True
@@ -668,6 +673,8 @@ def animate_neat_evolution(
 
     if not genomes:
         raise ValueError("genomes must not be empty")
+    if len(fitnesses) != len(genomes):
+        raise ValueError(f"fitnesses length ({len(fitnesses)}) must match genomes length ({len(genomes)})")
 
     bg = "#0b1120"
     panel_bg = "#111827"
@@ -783,6 +790,8 @@ def animate_neat_decision_evolution(
 
     if not genomes:
         raise ValueError("genomes must not be empty")
+    if len(fitnesses) != len(genomes):
+        raise ValueError(f"fitnesses length ({len(fitnesses)}) must match genomes length ({len(genomes)})")
 
     bg = "#0b1120"
     panel_bg = "#111827"
@@ -993,6 +1002,8 @@ def animate_hyperneat_evolution(
 
     if not genomes:
         raise ValueError("genomes must not be empty")
+    if len(fitnesses) != len(genomes):
+        raise ValueError(f"fitnesses length ({len(fitnesses)}) must match genomes length ({len(genomes)})")
 
     bg = "#0b1120"
     panel_bg = "#111827"
@@ -1210,6 +1221,10 @@ def animate_cppn_evolution(
 
     if not genomes:
         raise ValueError("genomes must not be empty")
+    if len(fitnesses) != len(genomes):
+        raise ValueError(f"fitnesses length ({len(fitnesses)}) must match genomes length ({len(genomes)})")
+    if gen_numbers is not None and len(gen_numbers) != len(genomes):
+        raise ValueError(f"gen_numbers length ({len(gen_numbers)}) must match genomes length ({len(genomes)})")
 
     bg = "#0b1120"
     panel_bg = "#111827"

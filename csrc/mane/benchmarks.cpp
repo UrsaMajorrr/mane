@@ -12,7 +12,10 @@ namespace mane {
 
 mx::array sphere_fitness(const mx::array& x) {
   auto xf = mx::astype(x, mx::float32);
-  if (kernels::is_gpu_active() && xf.ndim() == 2 && xf.shape(1) <= 1024) {
+  if (xf.ndim() < 1) {
+    throw std::invalid_argument("Sphere requires at least 1 dimension");
+  }
+  if (kernels::is_gpu_active() && xf.ndim() == 2 && xf.shape(0) > 0 && xf.shape(1) <= 1024) {
     return kernels::fused_sphere_2d(xf);
   }
   int axis = static_cast<int>(xf.ndim()) - 1;
@@ -25,7 +28,7 @@ mx::array rosenbrock_fitness(const mx::array& x) {
   if (ndim < 1 || xf.shape(ndim - 1) < 2) {
     throw std::invalid_argument("Rosenbrock requires at least 2 dimensions");
   }
-  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(1) <= 1024) {
+  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(0) > 0 && xf.shape(1) <= 1024) {
     return kernels::fused_rosenbrock_2d(xf);
   }
 
@@ -54,7 +57,7 @@ mx::array rastrigin_fitness(const mx::array& x) {
   if (ndim < 1) {
     throw std::invalid_argument("Rastrigin requires at least 1 dimension");
   }
-  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(1) <= 1024) {
+  if (kernels::is_gpu_active() && ndim == 2 && xf.shape(0) > 0 && xf.shape(1) <= 1024) {
     return kernels::fused_rastrigin_2d(xf);
   }
   int d = xf.shape(ndim - 1);
@@ -82,6 +85,9 @@ CartPoleState cartpole_reset(int batch_size, const mx::array& rng_key) {
 }
 
 CartPoleState cartpole_step(const CartPoleState& state, const mx::array& action) {
+  if (state.obs.ndim() != 2 || state.obs.shape(0) <= 0 || state.obs.shape(1) != 4) {
+    throw std::invalid_argument("cartpole_step: state.obs must have shape (batch_size > 0, 4)");
+  }
   auto act_i32 = mx::reshape(mx::astype(action, mx::int32), {state.obs.shape(0)});
   auto [next_obs, done_out, next_reward, next_steps] = kernels::fused_cartpole_step(
       state.obs, act_i32, state.done, state.total_reward, state.steps);
@@ -167,7 +173,10 @@ mx::array cartpole_rollout_mlp(
   }
 
   int popsize = params.shape(0);
-  int total_envs = popsize * num_episodes;
+  if (popsize <= 0) {
+    throw std::invalid_argument("cartpole_rollout_mlp: params popsize must be > 0");
+  }
+  int total_envs = kernels::checked_total_threads(popsize, num_episodes, 1, "cartpole_rollout_mlp");
   auto p = mx::astype(params, mx::float32);
 
   // Fast path: single-dispatch fused Metal kernel for 2-layer [4, H, 2] MLPs on GPU!

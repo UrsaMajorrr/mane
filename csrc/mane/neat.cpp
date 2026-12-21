@@ -465,11 +465,20 @@ NeatState neat_init(const NeatConfig& config, uint64_t seed) {
   if (config.num_inputs <= 0 || config.num_outputs <= 0 || config.popsize <= 0) {
     throw std::invalid_argument("NEAT: num_inputs, num_outputs, and popsize must be > 0");
   }
+  if (config.max_conns <= 0) {
+    throw std::invalid_argument("NEAT: max_conns must be > 0");
+  }
   if (config.num_inputs + config.num_outputs > config.max_nodes) {
     throw std::invalid_argument("NEAT: num_inputs + num_outputs exceeds max_nodes");
   }
   if (config.max_nodes > 128) {
     throw std::invalid_argument("NEAT: max_nodes must be <= 128 for register-resident GPU kernel");
+  }
+  if (config.survival_threshold <= 0.0f || config.survival_threshold > 1.0f) {
+    throw std::invalid_argument("NEAT: survival_threshold must be in (0, 1]");
+  }
+  if (config.species_elitism < 0) {
+    throw std::invalid_argument("NEAT: species_elitism must be >= 0");
   }
 
   NeatState st;
@@ -515,12 +524,24 @@ NeatBatch neat_compile_batch(const std::vector<NeatGenome>& genomes, const NeatC
   int P = static_cast<int>(genomes.size());
   int n_in = config.num_inputs;
   int n_out = config.num_outputs;
+  if (P <= 0) {
+    throw std::invalid_argument("neat_compile_batch: genomes must not be empty");
+  }
+  if (n_in <= 0 || n_out <= 0 || config.max_conns <= 0) {
+    throw std::invalid_argument("neat_compile_batch: num_inputs, num_outputs, and max_conns must be > 0");
+  }
+  if (config.max_nodes > 128 || n_in + n_out > config.max_nodes) {
+    throw std::invalid_argument("neat_compile_batch: require num_inputs + num_outputs <= max_nodes <= 128");
+  }
 
   // Tight dynamic padding: shrink GPU buffers to the actual max topology in this generation!
   int max_n = n_in + n_out;
   int max_c = 1;
   for (int p = 0; p < P; ++p) {
     const auto& g = genomes[static_cast<size_t>(p)];
+    if (static_cast<int>(g.nodes.size()) > 128) {
+      throw std::invalid_argument("neat_compile_batch: genome node count exceeds GPU limit (128)");
+    }
     int gn = std::min(config.max_nodes, static_cast<int>(g.nodes.size()));
     if (gn > max_n) max_n = gn;
     int gc = 0;
@@ -734,14 +755,22 @@ void neat_tell_inplace(
 
   const auto& pop = next.population;
   int P = static_cast<int>(pop.size());
-  auto f_arr = mx::reshape(mx::astype(fitness, mx::float32), {P});
+  if (P <= 0) {
+    throw std::invalid_argument("neat_tell: population must not be empty");
+  }
+  auto f_arr = mx::contiguous(mx::reshape(mx::astype(fitness, mx::float32), {P}));
   mx::eval(f_arr);
-  const float* f_ptr = f_arr.data<float>();
+  const float* raw_f = f_arr.data<float>();
+
+  // Sanitize NaN/Inf fitnesses so std::sort strict-weak-ordering and fitness sharing never see UB
+  std::vector<float> fit_vals(static_cast<size_t>(P), -1e30f);
+  const float* f_ptr = fit_vals.data();
 
   // 1. Track fitnesses and global best genome
   float min_fit = std::numeric_limits<float>::infinity();
   for (int i = 0; i < P; ++i) {
-    float fi = f_ptr[i];
+    float fi = std::isfinite(raw_f[i]) ? raw_f[i] : -1e30f;
+    fit_vals[static_cast<size_t>(i)] = fi;
     if (fi < min_fit) min_fit = fi;
     if (fi > next.best_fitness) {
       next.best_fitness = fi;
@@ -952,6 +981,12 @@ mx::array neat_forward(const NeatBatch& batch, const mx::array& x) {
     throw std::invalid_argument("neat_forward: x must be 2D (B, in) or 3D (P, B, in)");
   }
 
+  if (batch.popsize <= 0) {
+    throw std::invalid_argument("neat_forward: batch.popsize must be > 0");
+  }
+  if (B == 0) {
+    return mx::zeros({batch.popsize, 0, batch.num_outputs}, mx::float32);
+  }
   if (kernels::is_gpu_active()) {
     return kernels::fused_neat_forward(
         batch.node_bias,
@@ -971,7 +1006,8 @@ mx::array neat_forward(const NeatBatch& batch, const mx::array& x) {
         shared_x);
   }
 
-  // Exact CPU fallback using identical CSR topological traversal
+  // Exact CPU fallback using identical CSR topological traversal (contiguous row-major buffers)
+  auto xf_c = mx::contiguous(xf);
   mx::eval(
       {batch.node_bias,
        batch.node_act,
@@ -980,7 +1016,7 @@ mx::array neat_forward(const NeatBatch& batch, const mx::array& x) {
        batch.edge_end,
        batch.edge_src,
        batch.edge_weight,
-       xf});
+       xf_c});
 
   const float* bias_p = batch.node_bias.data<float>();
   const int32_t* act_p = batch.node_act.data<int32_t>();
@@ -989,7 +1025,7 @@ mx::array neat_forward(const NeatBatch& batch, const mx::array& x) {
   const int32_t* eend_p = batch.edge_end.data<int32_t>();
   const int32_t* esrc_p = batch.edge_src.data<int32_t>();
   const float* ew_p = batch.edge_weight.data<float>();
-  const float* x_p = xf.data<float>();
+  const float* x_p = xf_c.data<float>();
 
   int P = batch.popsize;
   int n_in = batch.num_inputs;
@@ -1042,7 +1078,10 @@ mx::array neat_cartpole_rollout(
     throw std::invalid_argument("num_episodes and max_steps must be > 0");
   }
 
-  int total_envs = batch.popsize * num_episodes;
+  if (batch.popsize <= 0) {
+    throw std::invalid_argument("neat_cartpole_rollout: batch.popsize must be > 0");
+  }
+  int total_envs = kernels::checked_total_threads(batch.popsize, num_episodes, 1, "neat_cartpole_rollout");
   auto init_obs = mx::random::uniform(-0.05f, 0.05f, {total_envs, 4}, mx::float32, rng_key);
 
   if (kernels::is_gpu_active()) {

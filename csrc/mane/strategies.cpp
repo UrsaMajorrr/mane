@@ -58,6 +58,18 @@ void validate_dims_pop(int num_dims, int popsize, const char* name) {
   }
 }
 
+void validate_solutions_shape(
+    const mx::array& solutions,
+    int popsize,
+    int num_dims,
+    const char* name) {
+  if (solutions.ndim() != 2 || solutions.shape(0) != popsize || solutions.shape(1) != num_dims) {
+    throw std::invalid_argument(
+        std::string(name) + ": solutions must have shape (" + std::to_string(popsize) + ", " +
+        std::to_string(num_dims) + ")");
+  }
+}
+
 } // namespace
 
 // ============================================================================
@@ -171,6 +183,15 @@ SimpleGAState simple_ga_init(
     uint64_t seed,
     const std::optional<mx::array>& init_mean) {
   validate_dims_pop(config.num_dims, config.popsize, "SimpleGA");
+  if (config.sigma_init < 0.0f || config.sigma_min < 0.0f) {
+    throw std::invalid_argument("SimpleGA: sigma_init and sigma_min must be >= 0");
+  }
+  if (config.elite_ratio <= 0.0f || config.elite_ratio > 1.0f) {
+    throw std::invalid_argument("SimpleGA: elite_ratio must be in (0, 1]");
+  }
+  if (config.crossover_rate < 0.0f || config.crossover_rate > 1.0f) {
+    throw std::invalid_argument("SimpleGA: crossover_rate must be in [0, 1]");
+  }
   auto key = mx::random::key(seed);
   auto [next_key, init_key] = mx::random::split(key);
 
@@ -198,6 +219,7 @@ SimpleGAState simple_ga_tell(
     const mx::array& solutions,
     const mx::array& fitness,
     const SimpleGAConfig& config) {
+  validate_solutions_shape(solutions, config.popsize, config.num_dims, "SimpleGA");
   auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
@@ -255,6 +277,15 @@ OpenAIESState openai_es_init(
     uint64_t seed,
     const std::optional<mx::array>& init_mean) {
   validate_dims_pop(config.num_dims, config.popsize, "OpenAIES");
+  if (config.sigma_init <= 0.0f || config.sigma_min <= 0.0f) {
+    throw std::invalid_argument("OpenAIES: sigma_init and sigma_min must be > 0");
+  }
+  if (config.beta1 <= 0.0f || config.beta1 >= 1.0f || config.beta2 <= 0.0f || config.beta2 >= 1.0f) {
+    throw std::invalid_argument("OpenAIES: beta1 and beta2 must be in (0, 1)");
+  }
+  if (config.eps <= 0.0f) {
+    throw std::invalid_argument("OpenAIES: eps must be > 0");
+  }
   auto mean = resolve_init_mean(config.num_dims, init_mean);
   return OpenAIESState{
       mean,
@@ -291,6 +322,7 @@ OpenAIESState openai_es_tell(
     const mx::array& solutions,
     const mx::array& fitness,
     const OpenAIESConfig& config) {
+  validate_solutions_shape(solutions, config.popsize, config.num_dims, "OpenAIES");
   auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
@@ -338,8 +370,8 @@ SNESState snes_init(
     uint64_t seed,
     const std::optional<mx::array>& init_mean) {
   validate_dims_pop(config.num_dims, config.popsize, "SNES");
-  if (config.sigma_init <= 0.0f) {
-    throw std::invalid_argument("SNES: sigma_init must be > 0");
+  if (config.sigma_init <= 0.0f || config.sigma_min <= 0.0f || config.sigma_max < config.sigma_min) {
+    throw std::invalid_argument("SNES: require sigma_init > 0 and 0 < sigma_min <= sigma_max");
   }
   auto mean = resolve_init_mean(config.num_dims, init_mean);
   float log_s0 = std::log(config.sigma_init);
@@ -378,6 +410,7 @@ SNESState snes_tell(
     const mx::array& solutions,
     const mx::array& fitness,
     const SNESConfig& config) {
+  validate_solutions_shape(solutions, config.popsize, config.num_dims, "SNES");
   auto f = mx::reshape(mx::astype(fitness, mx::float32), {config.popsize});
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);
@@ -443,8 +476,14 @@ CMAESState cma_es_init(
     const std::optional<mx::array>& init_mean) {
   int popsize = resolve_cma_popsize(config);
   validate_dims_pop(config.num_dims, popsize, "CMAES");
-  if (config.sigma_init <= 0.0f) {
-    throw std::invalid_argument("CMAES: sigma_init must be > 0");
+  if (config.sigma_init <= 0.0f || config.sigma_min <= 0.0f || config.sigma_max < config.sigma_min) {
+    throw std::invalid_argument("CMAES: require sigma_init > 0 and 0 < sigma_min <= sigma_max");
+  }
+  if (config.elite_ratio <= 0.0f || config.elite_ratio > 1.0f) {
+    throw std::invalid_argument("CMAES: elite_ratio must be in (0, 1]");
+  }
+  if (config.eig_eps <= 0.0f) {
+    throw std::invalid_argument("CMAES: eig_eps must be > 0");
   }
 
   int n = config.num_dims;
@@ -496,6 +535,7 @@ CMAESState cma_es_tell(
   int n = config.num_dims;
   double nd = static_cast<double>(n);
 
+  validate_solutions_shape(solutions, popsize, n, "CMAES");
   auto f = mx::reshape(mx::astype(fitness, mx::float32), {popsize});
   auto [best_params, best_fitness] =
       update_best(state.best_params, state.best_fitness, solutions, f);

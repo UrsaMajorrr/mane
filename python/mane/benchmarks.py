@@ -27,6 +27,8 @@ class CartPole:
     action_dim: int = 2
 
     def __init__(self, max_steps: int = 500) -> None:
+        if max_steps <= 0:
+            raise ValueError("CartPole max_steps must be > 0")
         self.max_steps = max_steps
 
     @staticmethod
@@ -63,6 +65,10 @@ class CartPole:
         num_episodes: int = 4,
     ) -> mx.array:
         """Evaluate any arbitrary ``mane.Policy(mlx.nn.Module)`` using ``mx.vmap`` + C++ CartPole."""
+        if num_episodes <= 0:
+            raise ValueError("num_episodes must be > 0")
+        if params.ndim != 2 or int(params.shape[0]) <= 0:
+            raise ValueError(f"Expected 2D params (popsize > 0, num_params), got {tuple(params.shape)}")
         popsize = int(params.shape[0])
         total_envs = popsize * num_episodes
         env = self.reset(total_envs, rng_key)

@@ -78,6 +78,15 @@ class Policy:
             params_batch: Shape ``(popsize, num_params)``.
             obs_batch: Shape ``(popsize, obs_dim)`` or ``(popsize, num_episodes, obs_dim)``.
         """
+        if params_batch.ndim != 2 or int(params_batch.shape[1]) != self.num_params:
+            raise ValueError(
+                f"Expected params_batch shape (popsize, {self.num_params}), got {tuple(params_batch.shape)}"
+            )
+        if obs_batch.ndim < 2 or int(obs_batch.shape[0]) != int(params_batch.shape[0]):
+            raise ValueError(
+                f"obs_batch leading dimension ({obs_batch.shape[0] if obs_batch.ndim >= 1 else None}) "
+                f"must match params_batch popsize ({params_batch.shape[0]})"
+            )
         saved_tree = self.module.trainable_parameters()
         try:
             return self._vmap_forward(params_batch, obs_batch)

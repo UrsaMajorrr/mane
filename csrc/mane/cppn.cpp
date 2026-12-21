@@ -20,7 +20,7 @@ mx::array cppn_make_grid_2d(
     throw std::invalid_argument("cppn_make_grid_2d: height and width must be > 0");
   }
   int dim = 2 + (include_radius ? 1 : 0) + (include_time ? 1 : 0);
-  int hw = height * width;
+  int hw = kernels::checked_total_threads(height, width, 1, "cppn_make_grid_2d");
   std::vector<float> buf(static_cast<size_t>(hw) * static_cast<size_t>(dim), 0.0f);
 
   for (int row = 0; row < height; ++row) {
@@ -60,6 +60,9 @@ mx::array cppn_render_2d(
     float time_val) {
   if (height <= 0 || width <= 0) {
     throw std::invalid_argument("cppn_render_2d: height and width must be > 0");
+  }
+  if (batch.popsize <= 0) {
+    throw std::invalid_argument("cppn_render_2d: batch.popsize must be > 0");
   }
   int expected_in = 2 + (include_radius ? 1 : 0) + (include_time ? 1 : 0);
   if (batch.num_inputs != expected_in) {

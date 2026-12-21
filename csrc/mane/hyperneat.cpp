@@ -39,7 +39,7 @@ HyperNeatSubstrate hyperneat_make_substrate(
       throw std::invalid_argument("All layer_coords must share the same coord_dim");
     }
     layer_sizes.push_back(lc.shape(0));
-    coords_f32.push_back(mx::astype(lc, mx::float32));
+    coords_f32.push_back(mx::contiguous(mx::astype(lc, mx::float32)));
   }
   mx::eval(coords_f32);
 
@@ -113,6 +113,9 @@ HyperNeatSubstrate hyperneat_make_substrate(
 mx::array hyperneat_decode(
     const NeatBatch& cppn_batch,
     const HyperNeatSubstrate& substrate) {
+  if (cppn_batch.popsize <= 0 || substrate.num_params <= 0) {
+    throw std::invalid_argument("hyperneat_decode: popsize and substrate.num_params must be > 0");
+  }
   if (cppn_batch.num_inputs != substrate.cppn_input_dim) {
     throw std::invalid_argument(
         "CPPN num_inputs (" + std::to_string(cppn_batch.num_inputs) +
@@ -184,7 +187,13 @@ mx::array hyperneat_substrate_forward(
     const mx::array& x,
     const std::vector<int>& layer_sizes,
     NeatActivation output_activation) {
+  if (params.ndim() != 2) {
+    throw std::invalid_argument("hyperneat_substrate_forward: params must be 2D (popsize, num_params)");
+  }
   auto xf = mx::astype(x, mx::float32);
+  if (xf.ndim() != 2 && xf.ndim() != 3) {
+    throw std::invalid_argument("hyperneat_substrate_forward: x must be 2D (B, in_dim) or 3D (P, B, in_dim)");
+  }
   int popsize = params.shape(0);
   mx::array x3 = (xf.ndim() == 2)
                      ? mx::broadcast_to(mx::expand_dims(xf, 0), {popsize, xf.shape(0), xf.shape(1)})
