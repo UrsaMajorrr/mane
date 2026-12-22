@@ -2936,6 +2936,380 @@ def animate_novelty_search_maze(
         plt.close(fig)
 
 
+def animate_qd_illumination(
+    nslc_history: list[dict[str, Any]],
+    grid_history: list[dict[str, Any]],
+    cvt_history: list[dict[str, Any]],
+    obj_history: list[dict[str, Any]],
+    cvt_centroids: np.ndarray,
+    output_path: str | Path,
+    *,
+    fps: int = 12,
+    dpi: int = 120,
+    hold_end_frames: int = 14,
+) -> Path:
+    """Render side-by-side Quality-Diversity illumination animation comparing:
+      1. Pareto NSLC (Lehman & Stanley, 2011) — unstructured k-NN niche archive
+      2. Grid MAP-Elites (Mouret & Clune, 2015) — structured 2D behavioral heatmap
+      3. CVT-MAP-Elites (Vassiliades et al., 2018) — Voronoi tessellation mosaic
+
+    Plus a bottom strip showing live 12-DOF kinematic arm elites untangling across
+    compass targets and live QD-Score curves vs. Objective GA.
+    """
+    plt, animation, _, np = _require_viz_deps()
+    import matplotlib.gridspec as gridspec
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#fbbf24"
+    violet = "#a78bfa"
+
+    n_frames = min(len(nslc_history), len(grid_history), len(cvt_history), len(obj_history))
+    if n_frames == 0:
+        raise ValueError("animate_qd_illumination requires non-empty history")
+
+    # Precompute pixel-exact Voronoi cell map & borders for CVT-MAP-Elites (zero scipy dep!)
+    cents = np.asarray(cvt_centroids, dtype=np.float32)  # (C, 2) in [-1, 1]^2
+    res = 160
+    lin = np.linspace(-1.0, 1.0, res, dtype=np.float32)
+    gx_m, gy_m = np.meshgrid(lin, lin)  # (res, res)
+    pix = np.stack([gx_m.ravel(), gy_m.ravel()], axis=1)  # (res^2, 2)
+    # Chunked nearest-centroid lookup so memory stays tiny
+    pix_cell = np.empty(len(pix), dtype=np.int32)
+    chunk = 4096
+    for s0 in range(0, len(pix), chunk):
+        sub = pix[s0 : s0 + chunk]
+        d2 = np.sum((sub[:, None, :] - cents[None, :, :]) ** 2, axis=-1)
+        pix_cell[s0 : s0 + chunk] = np.argmin(d2, axis=1)
+    vor_id = pix_cell.reshape(res, res)
+    # Voronoi edge mask where adjacent pixels belong to different cells
+    vor_edge = np.zeros((res, res), dtype=bool)
+    vor_edge[:-1, :] |= vor_id[:-1, :] != vor_id[1:, :]
+    vor_edge[:, :-1] |= vor_id[:, :-1] != vor_id[:, 1:]
+
+    gens = np.array([h["gen"] for h in grid_history[:n_frames]], dtype=np.int32)
+    obj_qds = np.array([h["qd_score"] for h in obj_history[:n_frames]], dtype=np.float32)
+    nslc_qds = np.array([h["qd_score"] for h in nslc_history[:n_frames]], dtype=np.float32)
+    grid_qds = np.array([h["qd_score"] for h in grid_history[:n_frames]], dtype=np.float32)
+    cvt_qds = np.array([h["qd_score"] for h in cvt_history[:n_frames]], dtype=np.float32)
+
+    cmap = plt.get_cmap("plasma").with_extremes(bad="#111827")
+
+    # 8 compass target points inside the unit disk to visualize evolving arm elites
+    probe_angles = np.linspace(0.0, 2.0 * math.pi, 8, endpoint=False)
+    probe_targets = np.stack([0.68 * np.cos(probe_angles), 0.68 * np.sin(probe_angles)], axis=1)
+    probe_colors = [cyan, emerald, gold, violet, coral, "#60a5fa", "#f472b6", "#a3e635"]
+
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * hold_end_frames
+
+    fig = plt.figure(figsize=(14.4, 8.2), facecolor=bg)
+    gs_top = gridspec.GridSpec(
+        1, 3, wspace=0.14, left=0.04, right=0.96, top=0.84, bottom=0.41
+    )
+    gs_bot = gridspec.GridSpec(
+        1, 2, wspace=0.18, left=0.05, right=0.96, top=0.33, bottom=0.08
+    )
+    ax_nslc = fig.add_subplot(gs_top[0, 0])
+    ax_grid = fig.add_subplot(gs_top[0, 1])
+    ax_cvt = fig.add_subplot(gs_top[0, 2])
+    ax_arms = fig.add_subplot(gs_bot[0, 0])
+    ax_qd = fig.add_subplot(gs_bot[0, 1])
+
+    fig.suptitle(
+        "MANE Quality-Diversity Illumination  —  Pareto NSLC  vs.  Grid MAP-Elites  vs.  CVT-MAP-Elites",
+        color=fg,
+        fontsize=13.0,
+        fontweight="bold",
+        y=0.965,
+    )
+    sub_txt = fig.text(0.5, 0.916, "", ha="center", va="center", color=muted, fontsize=9.4)
+
+    def _draw_arm_kinematics(ax, theta_vec: np.ndarray, col: str, alpha: float = 0.92):
+        L = len(theta_vec)
+        ang = np.cumsum(theta_vec)
+        xs = np.concatenate([[0.0], np.cumsum(np.cos(ang)) / float(L)])
+        ys = np.concatenate([[0.0], np.cumsum(np.sin(ang)) / float(L)])
+        ax.plot(xs, ys, color=col, lw=2.2, alpha=alpha, solid_capstyle="round", zorder=5)
+        ax.scatter([xs[-1]], [ys[-1]], s=34, color=col, edgecolors=bg, lw=0.7, zorder=6)
+
+    def _draw_frame(idx: int):
+        hn = nslc_history[idx]
+        hg = grid_history[idx]
+        hc = cvt_history[idx]
+        cur_gen = int(hg["gen"])
+
+        sub_txt.set_text(
+            f"12-DOF Redundant Kinematic Arm Illumination  •  Gen {cur_gen:3d}/{int(gens[-1])}  •  "
+            f"Color = Posture Smoothness exp(-std(θ)) ∈ [0, 1]  (Iso+LineDD on Metal GPU)"
+        )
+
+        # --- 1. Pareto NSLC (Unstructured Archive) ---
+        ax_nslc.clear()
+        ax_nslc.set_facecolor(panel_bg)
+        ax_nslc.add_patch(plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#334155", lw=1.1, ls="--"))
+        nd = np.asarray(hn["descriptors"], dtype=np.float32)
+        nf = np.asarray(hn["fitness"], dtype=np.float32)
+        if len(nd) > 0:
+            ax_nslc.scatter(
+                nd[:, 0], nd[:, 1], c=nf, cmap=cmap, vmin=0.25, vmax=1.0,
+                s=22, edgecolors=bg, linewidths=0.25, zorder=4
+            )
+        ax_nslc.set_xlim(-1.05, 1.05)
+        ax_nslc.set_ylim(-1.05, 1.05)
+        ax_nslc.set_aspect("equal")
+        ax_nslc.set_xticks([])
+        ax_nslc.set_yticks([])
+        ax_nslc.set_title(
+            f"1. Pareto NSLC (Lehman & Stanley, 2011)\n"
+            f"Niches: {len(nd):3d}  |  Local Repl: {hn['replaced']:4d}  |  QD: {hn['qd_score']:.0f}",
+            color=violet, fontsize=9.3, fontweight="bold", pad=6,
+        )
+        for sp in ax_nslc.spines.values():
+            sp.set_color(violet)
+            sp.set_linewidth(1.3)
+
+        # --- 2. Grid MAP-Elites (25x25 Heatmap) ---
+        ax_grid.clear()
+        ax_grid.set_facecolor(panel_bg)
+        grid_f = np.asarray(hg["fitness_grid"], dtype=np.float32)
+        # Transpose so x is horizontal and y is vertical
+        ax_grid.imshow(
+            grid_f.T, origin="lower", extent=(-1.0, 1.0, -1.0, 1.0),
+            cmap=cmap, vmin=0.25, vmax=1.0, interpolation="nearest", zorder=2
+        )
+        ax_grid.add_patch(plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#cbd5e1", lw=1.0, ls="--", alpha=0.5, zorder=3))
+        ax_grid.set_xlim(-1.05, 1.05)
+        ax_grid.set_ylim(-1.05, 1.05)
+        ax_grid.set_aspect("equal")
+        ax_grid.set_xticks([])
+        ax_grid.set_yticks([])
+        ax_grid.set_title(
+            f"2. Grid MAP-Elites (Mouret & Clune, 2015)\n"
+            f"Filled: {hg['filled']:3d}/625  |  Mean Q: {hg['mean_q']:.3f}  |  QD: {hg['qd_score']:.0f}",
+            color=emerald, fontsize=9.3, fontweight="bold", pad=6,
+        )
+        for sp in ax_grid.spines.values():
+            sp.set_color(emerald)
+            sp.set_linewidth(1.5)
+
+        # --- 3. CVT-MAP-Elites (Voronoi Mosaic) ---
+        ax_cvt.clear()
+        ax_cvt.set_facecolor(panel_bg)
+        cf = np.asarray(hc["elite_fitness"], dtype=np.float32)
+        cocc = np.asarray(hc["occupied"], dtype=bool)
+        cell_val = np.where(cocc, cf, np.nan)
+        vor_img = cell_val[vor_id]
+        # Darken Voronoi borders cleanly via RGB compositing
+        norm_v = np.clip((vor_img - 0.25) / 0.75, 0.0, 1.0)
+        rgba = cmap(norm_v)
+        empty_m = np.isnan(vor_img)
+        rgba[empty_m] = [15 / 255.0, 23 / 255.0, 42 / 255.0, 1.0]
+        rgba[vor_edge, :3] *= 0.55
+        ax_cvt.imshow(rgba, origin="lower", extent=(-1.0, 1.0, -1.0, 1.0), interpolation="nearest", zorder=2)
+        ax_cvt.add_patch(plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#cbd5e1", lw=1.0, ls="--", alpha=0.5, zorder=3))
+        ax_cvt.set_xlim(-1.05, 1.05)
+        ax_cvt.set_ylim(-1.05, 1.05)
+        ax_cvt.set_aspect("equal")
+        ax_cvt.set_xticks([])
+        ax_cvt.set_yticks([])
+        ax_cvt.set_title(
+            f"3. CVT-MAP-Elites (Vassiliades et al., 2018)\n"
+            f"Voronoi: {hc['filled']:3d}/{len(cents)}  |  Mean Q: {hc['mean_q']:.3f}  |  QD: {hc['qd_score']:.0f}",
+            color=cyan, fontsize=9.3, fontweight="bold", pad=6,
+        )
+        for sp in ax_cvt.spines.values():
+            sp.set_color(cyan)
+            sp.set_linewidth(1.4)
+
+        # --- Bottom-Left: Live 12-DOF Kinematic Arm Repertoire Showcase ---
+        ax_arms.clear()
+        ax_arms.set_facecolor(panel_bg)
+        ax_arms.add_patch(plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#334155", lw=1.0, ls="--"))
+        ax_arms.add_patch(plt.Circle((0.0, 0.0), 0.68, fill=False, edgecolor="#1e293b", lw=0.8, ls=":"))
+        ax_arms.scatter([0.0], [0.0], s=65, color=fg, edgecolors=bg, zorder=8)
+
+        ep_g = np.asarray(hg["elite_params"], dtype=np.float32)
+        ed_g = np.asarray(hg["elite_descriptors"], dtype=np.float32)
+        ef_g = np.asarray(hg["elite_fitness"], dtype=np.float32)
+        if len(ed_g) > 0:
+            for t_xy, col in zip(probe_targets, probe_colors):
+                d2 = np.sum((ed_g - t_xy[None, :]) ** 2, axis=1)
+                best_i = int(np.argmin(d2))
+                if d2[best_i] < 0.06:
+                    _draw_arm_kinematics(ax_arms, ep_g[best_i], col)
+
+        ax_arms.set_xlim(-1.08, 1.08)
+        ax_arms.set_ylim(-1.08, 1.08)
+        ax_arms.set_aspect("equal")
+        ax_arms.set_xticks([])
+        ax_arms.set_yticks([])
+        ax_arms.set_title(
+            "Evolved 12-DOF Arm Elites (8 Compass Niches Untangling to Smooth Arcs)",
+            color=fg, fontsize=9.2, fontweight="bold", pad=5,
+        )
+        for sp in ax_arms.spines.values():
+            sp.set_color("#334155")
+
+        # --- Bottom-Right: QD-Score Comparison Curve ---
+        ax_qd.clear()
+        ax_qd.set_facecolor(panel_bg)
+        end_i = idx + 1
+        ax_qd.plot(gens[:end_i], grid_qds[:end_i], color=emerald, lw=2.4, label="Grid MAP-Elites")
+        ax_qd.plot(gens[:end_i], cvt_qds[:end_i], color=cyan, lw=2.2, label="CVT-MAP-Elites")
+        ax_qd.plot(gens[:end_i], nslc_qds[:end_i], color=violet, lw=2.2, label="Pareto NSLC")
+        ax_qd.plot(gens[:end_i], obj_qds[:end_i], color=coral, lw=2.0, ls="--", label="Objective GA (baseline)")
+        ax_qd.set_xlim(int(gens[0]), max(int(gens[-1]), int(gens[0]) + 1))
+        ax_qd.set_ylim(0.0, max(100.0, float(max(grid_qds.max(), cvt_qds.max(), nslc_qds.max())) * 1.12))
+        ax_qd.set_xlabel("Generation (128 evals/gen)", color=muted, fontsize=8.5)
+        ax_qd.set_ylabel("QD-Score (25×25 Grid)", color=muted, fontsize=8.5)
+        ax_qd.set_title("Quality-Diversity Illumination Progress (QD-Score)", color=fg, fontsize=9.2, fontweight="bold", pad=5)
+        ax_qd.tick_params(colors=muted, labelsize=8.0)
+        ax_qd.grid(True, color="#1e293b", lw=0.7)
+        ax_qd.legend(loc="lower right", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.8)
+        for sp in ax_qd.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def animate_map_elites_lineage(
+    methods: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    title: str = "MANE MAP-Elites Lineage  —  MAP-Elites → ME-ES → CMA-ME → CMA-MAE → CMA-MEGA",
+    subtitle_prefix: str = "100-D Shifted Linear Projection Sphere (Fontaine & Nikolaidis 2021 / 2023)",
+    vmin: float = 0.0,
+    vmax: float = 100.0,
+    fps: int = 12,
+    dpi: int = 120,
+    hold_end_frames: int = 14,
+) -> Path:
+    """Render a 5-panel historical MAP-Elites lineage illumination animation.
+
+    Each entry in ``methods`` is a dict with:
+      - ``name`` (str): e.g. ``"MAP-Elites (2015)"``
+      - ``color`` (str): hex accent color
+      - ``history`` (list[dict]): snapshots with keys ``gen``, ``evals``, ``fitness_grid``,
+        ``coverage``, ``qd_score``, ``best``
+    """
+    plt, animation, _, np = _require_viz_deps()
+    import matplotlib.gridspec as gridspec
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+
+    k = len(methods)
+    if k == 0:
+        raise ValueError("animate_map_elites_lineage requires at least 1 method")
+    n_frames = min(len(m["history"]) for m in methods)
+    if n_frames == 0:
+        raise ValueError("animate_map_elites_lineage requires non-empty histories")
+
+    cmap = plt.get_cmap("inferno").with_extremes(bad="#111827")
+    evals = np.array([h["evals"] for h in methods[0]["history"][:n_frames]], dtype=np.float32) / 1000.0
+    qd_curves = [np.array([h["qd_score"] for h in m["history"][:n_frames]], dtype=np.float32) / 1000.0 for m in methods]
+    cov_curves = [np.array([h["coverage"] * 100.0 for h in m["history"][:n_frames]], dtype=np.float32) for m in methods]
+    max_qd = max(1.0, max(float(c.max()) for c in qd_curves))
+
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * hold_end_frames
+
+    fig = plt.figure(figsize=(15.4, 7.6), facecolor=bg)
+    gs_top = gridspec.GridSpec(1, k, wspace=0.14, left=0.03, right=0.97, top=0.81, bottom=0.45)
+    gs_bot = gridspec.GridSpec(1, 2, wspace=0.18, left=0.06, right=0.96, top=0.35, bottom=0.09)
+    top_axes = [fig.add_subplot(gs_top[0, i]) for i in range(k)]
+    ax_qd = fig.add_subplot(gs_bot[0, 0])
+    ax_cov = fig.add_subplot(gs_bot[0, 1])
+
+    fig.suptitle(title, color=fg, fontsize=13.0, fontweight="bold", y=0.962)
+    sub_txt = fig.text(0.5, 0.910, "", ha="center", va="center", color=muted, fontsize=9.4)
+
+    def _draw_frame(idx: int):
+        cur_k_evals = float(evals[idx])
+        cur_gen = int(methods[0]["history"][idx]["gen"])
+        sub_txt.set_text(
+            f"{subtitle_prefix}   •   Gen {cur_gen:3d}  ({cur_k_evals:4.1f}k evals / method on Metal GPU)"
+        )
+
+        for i, m in enumerate(methods):
+            ax = top_axes[i]
+            h = m["history"][idx]
+            col = m["color"]
+            ax.clear()
+            ax.set_facecolor(panel_bg)
+            grid = np.asarray(h["fitness_grid"], dtype=np.float32)
+            ax.imshow(
+                grid.T,
+                origin="lower",
+                cmap=cmap,
+                vmin=vmin,
+                vmax=vmax,
+                interpolation="nearest",
+            )
+            ax.set_aspect("equal")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.set_title(
+                f"{m['name']}\nCov: {h['coverage']*100:4.1f}%  |  QD: {h['qd_score']/1000.0:4.1f}k",
+                color=col,
+                fontsize=8.8,
+                fontweight="bold",
+                pad=6,
+            )
+            for sp in ax.spines.values():
+                sp.set_color(col)
+                sp.set_linewidth(1.5)
+
+        end_i = idx + 1
+        # Bottom-Left: QD-Score
+        ax_qd.clear()
+        ax_qd.set_facecolor(panel_bg)
+        for i, m in enumerate(methods):
+            ax_qd.plot(evals[:end_i], qd_curves[i][:end_i], color=m["color"], lw=2.3, label=m["name"])
+        ax_qd.set_xlim(float(evals[0]), max(float(evals[-1]), float(evals[0]) + 0.1))
+        ax_qd.set_ylim(0.0, max_qd * 1.10)
+        ax_qd.set_xlabel("Evaluations (×1,000)", color=muted, fontsize=8.5)
+        ax_qd.set_ylabel("QD-Score (×1,000)", color=muted, fontsize=8.5)
+        ax_qd.set_title("QD-Score Illumination Speed (Higher = Better)", color=fg, fontsize=9.4, fontweight="bold", pad=5)
+        ax_qd.tick_params(colors=muted, labelsize=8.0)
+        ax_qd.grid(True, color="#1e293b", lw=0.7)
+        ax_qd.legend(loc="upper left", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        for sp in ax_qd.spines.values():
+            sp.set_color("#334155")
+
+        # Bottom-Right: Archive Coverage
+        ax_cov.clear()
+        ax_cov.set_facecolor(panel_bg)
+        for i, m in enumerate(methods):
+            ax_cov.plot(evals[:end_i], cov_curves[i][:end_i], color=m["color"], lw=2.3, label=m["name"])
+        ax_cov.set_xlim(float(evals[0]), max(float(evals[-1]), float(evals[0]) + 0.1))
+        ax_cov.set_ylim(0.0, 104.0)
+        ax_cov.set_xlabel("Evaluations (×1,000)", color=muted, fontsize=8.5)
+        ax_cov.set_ylabel("Archive Coverage (%)", color=muted, fontsize=8.5)
+        ax_cov.set_title("Behavioral Space Coverage (% of 30×30 Grid Filled)", color=fg, fontsize=9.4, fontweight="bold", pad=5)
+        ax_cov.tick_params(colors=muted, labelsize=8.0)
+        ax_cov.grid(True, color="#1e293b", lw=0.7)
+        ax_cov.legend(loc="lower right", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        for sp in ax_cov.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -2946,10 +3320,12 @@ __all__ = [
     "animate_es_hyperneat_evolution",
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",
+    "animate_map_elites_lineage",
     "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
     "animate_novelty_search_maze",
+    "animate_qd_illumination",
     "animate_robots_showcase",
     "record_2d_optimization",
     "record_cartpole_episode",

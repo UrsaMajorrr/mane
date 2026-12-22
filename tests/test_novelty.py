@@ -146,6 +146,71 @@ def test_novelty_search_nslc_and_hybrid_with_vector_strategy():
         assert ns.archive.size >= 1
 
 
+def test_nsga2_exact_fronts_crowding_and_nan_safety():
+    """Verify exact Deb et al. (2002) NSGA-II non-dominated sorting and crowding distance."""
+    # Front 0: (1.0, 0.0), (0.6, 0.5), (0.0, 1.0)
+    # Front 1: (0.5, 0.4), (0.2, 0.45) [both dominated by (0.6, 0.5)]
+    # Front 2: (0.1, 0.1)              [dominated by Front 1]
+    # Front 3: (nan, 0.5)              [non-finite treated as -inf]
+    obj1 = mx.array([1.0, 0.6, 0.0, 0.5, 0.2, 0.1, float("nan")], dtype=mx.float32)
+    obj2 = mx.array([0.0, 0.5, 1.0, 0.4, 0.45, 0.1, 0.5], dtype=mx.float32)
+    ranks, crowd, scores = F.nsga2_rank_and_crowding(obj1, obj2)
+    mx.eval(ranks, crowd, scores)
+
+    r_np = np.asarray(ranks)
+    c_np = np.asarray(crowd)
+    s_np = np.asarray(scores)
+    assert list(r_np) == [0, 0, 0, 1, 1, 2, 3]
+    # Boundary points on Front 0 must have infinite crowding distance
+    assert np.isinf(c_np[0]) and np.isinf(c_np[2])
+    assert np.isfinite(c_np[1]) and c_np[1] > 0.0
+    # Composite score strictly orders Front 0 > Front 1 > Front 2 > Front 3
+    assert min(s_np[0], s_np[1], s_np[2]) > max(s_np[3], s_np[4]) > s_np[5] > s_np[6]
+
+
+def test_standalone_nslc_illuminates_12dof_arm_repertoire():
+    """Verify standalone Pareto NSLC discovers a smooth, high-quality repertoire across the 12-DOF arm workspace."""
+    L = 12
+    scale = 1.0 / L
+
+    def eval_arm(theta: mx.array):
+        ang = mx.cumsum(theta, axis=1)
+        x = mx.sum(mx.cos(ang), axis=1) * scale
+        y = mx.sum(mx.sin(ang), axis=1) * scale
+        bd = mx.stack([x, y], axis=1)
+        # Smoothness quality in (0, 1]: 1.0 = zero joint variance (constant-curvature arc)
+        fit = mx.exp(-mx.std(theta, axis=1))
+        return bd, fit
+
+    nslc = mane.NSLC(
+        num_dims=L,
+        descriptor_dim=2,
+        popsize=64,
+        k=15,
+        min_bound=-np.pi,
+        max_bound=np.pi,
+        iso_sigma=0.12,
+        line_sigma=0.25,
+        threshold_init=0.08,
+        local_radius=0.06,
+        max_archive_size=1024,
+        max_add_per_gen=12,
+        seed=7,
+    )
+    for _ in range(90):
+        sols = nslc.ask()
+        bd, fit = eval_arm(sols)
+        nslc.tell(sols, bd, fit)
+
+    mx.eval(nslc.archive_descriptors, nslc.archive_fitness)
+    mean_q = float(mx.mean(nslc.archive_fitness).item())
+    assert nslc.archive_size >= 150, f"Expected diverse repertoire, got archive_size={nslc.archive_size}"
+    assert nslc.total_replaced >= 30, f"Expected local competition replacements, got {nslc.total_replaced}"
+    assert nslc.pareto_front_size >= 2
+    assert mean_q > 0.62, f"Expected high-quality smooth arms across niches, got mean_q={mean_q:.3f}"
+    assert nslc.best_fitness > 0.90
+
+
 def test_animate_novelty_search_maze(tmp_path):
     """Smoke test for the side-by-side Novelty vs Objective Hard Maze animation."""
     maze = mane.MazeRobot(preset="hard", max_steps=40)

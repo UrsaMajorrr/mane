@@ -1,0 +1,817 @@
+#include "mane/qd_emitters.hpp"
+#include "mane/strategies.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <vector>
+
+namespace mane {
+
+namespace {
+
+struct FastRng {
+  uint64_t s;
+  explicit FastRng(uint64_t seed) : s(seed ? seed : 0x9e3779b97f4a7c15ULL) {}
+  uint64_t next_u64() {
+    uint64_t z = (s += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+  }
+  float uniform() {
+    return static_cast<float>((next_u64() >> 40) * (1.0 / 16777216.0));
+  }
+  int randint(int bound) {
+    return static_cast<int>(next_u64() % static_cast<uint64_t>(bound));
+  }
+  float normal() {
+    float u1 = std::max(1e-7f, uniform());
+    float u2 = uniform();
+    return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853071795864769f * u2);
+  }
+};
+
+mx::array sample_init_point(const MapElitesConfig& cfg, FastRng& rng) {
+  int N = cfg.num_dims;
+  std::vector<float> buf(static_cast<size_t>(N));
+  bool finite_box = std::isfinite(cfg.min_bound) && std::isfinite(cfg.max_bound);
+  for (int i = 0; i < N; ++i) {
+    float v = finite_box
+                  ? (cfg.min_bound + rng.uniform() * (cfg.max_bound - cfg.min_bound))
+                  : (cfg.init_mean + cfg.init_sigma * rng.normal());
+    if (std::isfinite(cfg.min_bound) && v < cfg.min_bound) v = cfg.min_bound;
+    if (std::isfinite(cfg.max_bound) && v > cfg.max_bound) v = cfg.max_bound;
+    buf[static_cast<size_t>(i)] = v;
+  }
+  return mx::array(buf.data(), {N}, mx::float32);
+}
+
+mx::array sample_archive_elite_or_init(
+    const MapElitesState& archive,
+    const MapElitesConfig& cfg,
+    FastRng& rng) {
+  if (archive.num_filled <= 0) {
+    return sample_init_point(cfg, rng);
+  }
+  auto occ_c = mx::contiguous(archive.occupied);
+  auto ep_c = mx::contiguous(archive.elite_params);
+  mx::eval({occ_c, ep_c});
+  const bool* occ = occ_c.data<bool>();
+  const float* ep = ep_c.data<float>();
+  std::vector<int> filled;
+  filled.reserve(static_cast<size_t>(archive.num_filled));
+  for (int c = 0; c < archive.num_cells; ++c) {
+    if (occ[c]) filled.push_back(c);
+  }
+  if (filled.empty()) return sample_init_point(cfg, rng);
+  int pick = filled[static_cast<size_t>(rng.randint(static_cast<int>(filled.size())))];
+  return mx::array(ep + static_cast<size_t>(pick * cfg.num_dims), {cfg.num_dims}, mx::float32);
+}
+
+mx::array sample_unit_dir(int D, FastRng& rng) {
+  std::vector<float> v(static_cast<size_t>(D));
+  float norm2 = 0.0f;
+  for (int d = 0; d < D; ++d) {
+    v[static_cast<size_t>(d)] = rng.normal();
+    norm2 += v[static_cast<size_t>(d)] * v[static_cast<size_t>(d)];
+  }
+  float inv = 1.0f / std::sqrt(std::max(1e-12f, norm2));
+  for (float& x : v) x *= inv;
+  return mx::array(v.data(), {D}, mx::float32);
+}
+
+mx::array clamp_box(const mx::array& x, float lo, float hi) {
+  mx::array out = x;
+  if (std::isfinite(lo)) out = mx::maximum(out, mx::array(lo, mx::float32));
+  if (std::isfinite(hi)) out = mx::minimum(out, mx::array(hi, mx::float32));
+  return out;
+}
+
+// Compute canonical Hansen (2016) log-recombination weights for `mu` selected parents
+std::pair<std::vector<float>, double> cma_log_weights(int mu) {
+  std::vector<float> w(static_cast<size_t>(mu));
+  double sum_w = 0.0;
+  for (int i = 0; i < mu; ++i) {
+    double wi = std::log(static_cast<double>(mu) + 0.5) - std::log(static_cast<double>(i + 1));
+    w[static_cast<size_t>(i)] = static_cast<float>(wi);
+    sum_w += wi;
+  }
+  double sum_w2 = 0.0;
+  for (int i = 0; i < mu; ++i) {
+    w[static_cast<size_t>(i)] = static_cast<float>(w[static_cast<size_t>(i)] / sum_w);
+    double wi = static_cast<double>(w[static_cast<size_t>(i)]);
+    sum_w2 += wi * wi;
+  }
+  double mu_eff = 1.0 / std::max(1e-12, sum_w2);
+  return {std::move(w), mu_eff};
+}
+
+// Shared Hansen (2016) CMA-ES update on a d-dimensional distribution given ranked
+// winning displacements `y_ranked (mu, d)` where y_i = (x_i - mean) / sigma.
+// Returns `false` if covariance/sigma degenerated and requires restart.
+bool cma_update_from_ranked_y(
+    mx::array& mean,
+    float& sigma,
+    mx::array& p_sigma,
+    mx::array& p_c,
+    mx::array& C,
+    mx::array& B,
+    mx::array& D,
+    mx::array& invsqrtC,
+    const mx::array& y_ranked,  // (mu, dim)
+    int& step_count,
+    int& eig_steps,
+    int eig_interval,
+    float sigma_min,
+    float sigma_max,
+    float eig_eps,
+    bool update_mean) {
+  int mu = y_ranked.shape(0);
+  int dim = y_ranked.shape(1);
+  if (mu <= 0) return false;
+
+  double nd = static_cast<double>(dim);
+  auto [w_vec, mu_eff] = cma_log_weights(mu);
+  auto weights = mx::array(w_vec.data(), {mu}, mx::float32);
+
+  double c_sigma = (mu_eff + 2.0) / (nd + mu_eff + 5.0);
+  double d_sigma = 1.0 + 2.0 * std::max(0.0, std::sqrt((mu_eff - 1.0) / (nd + 1.0)) - 1.0) + c_sigma;
+  double chi_n = std::sqrt(nd) * (1.0 - 1.0 / (4.0 * nd) + 1.0 / (21.0 * nd * nd));
+  double c_c = (4.0 + mu_eff / nd) / (nd + 4.0 + 2.0 * mu_eff / nd);
+  double c_1 = 2.0 / ((nd + 1.3) * (nd + 1.3) + mu_eff);
+  double c_mu = std::min(
+      1.0 - c_1,
+      2.0 * (mu_eff - 2.0 + 1.0 / mu_eff) / ((nd + 2.0) * (nd + 2.0) + mu_eff));
+
+  auto y_w = mx::matmul(weights, y_ranked);  // (dim,)
+  if (update_mean) {
+    mean = mean + mx::array(sigma, mx::float32) * y_w;
+  }
+
+  float ps_coeff = static_cast<float>(std::sqrt(c_sigma * (2.0 - c_sigma) * mu_eff));
+  auto c_inv_y = mx::matmul(y_w, invsqrtC);
+  p_sigma = mx::array(static_cast<float>(1.0 - c_sigma), mx::float32) * p_sigma +
+            mx::array(ps_coeff, mx::float32) * c_inv_y;
+
+  step_count += 1;
+  auto norm_ps_arr = mx::sqrt(mx::sum(mx::square(p_sigma)) + mx::array(1e-20f, mx::float32));
+  mx::eval(norm_ps_arr);
+  float norm_ps = norm_ps_arr.item<float>();
+  if (!std::isfinite(norm_ps)) return false;
+
+  double ps_denom = std::sqrt(std::max(1e-12, 1.0 - std::pow(1.0 - c_sigma, 2.0 * step_count)));
+  double h_thresh = (1.4 + 2.0 / (nd + 1.0)) * chi_n;
+  float h_sig = ((static_cast<double>(norm_ps) / ps_denom) < h_thresh) ? 1.0f : 0.0f;
+
+  double exp_arg = std::max(-1.0, std::min(1.0, (c_sigma / d_sigma) * (norm_ps / chi_n - 1.0)));
+  sigma = static_cast<float>(sigma * std::exp(exp_arg));
+  if (!std::isfinite(sigma) || sigma < sigma_min || sigma > sigma_max) {
+    return false;
+  }
+
+  float pc_coeff = static_cast<float>(h_sig * std::sqrt(c_c * (2.0 - c_c) * mu_eff));
+  p_c = mx::array(static_cast<float>(1.0 - c_c), mx::float32) * p_c +
+        mx::array(pc_coeff, mx::float32) * y_w;
+
+  double delta_h = (1.0 - static_cast<double>(h_sig)) * c_c * (2.0 - c_c);
+  float c_keep = static_cast<float>(1.0 - c_1 - c_mu + c_1 * delta_h);
+  auto rank_one = mx::outer(p_c, p_c);
+  auto rank_mu = mx::matmul(mx::transpose(y_ranked) * weights, y_ranked);
+  C = mx::array(c_keep, mx::float32) * C +
+      mx::array(static_cast<float>(c_1), mx::float32) * rank_one +
+      mx::array(static_cast<float>(c_mu), mx::float32) * rank_mu;
+  C = mx::array(0.5f, mx::float32) * (C + mx::transpose(C));
+
+  eig_steps += 1;
+  if (eig_steps >= std::max(1, eig_interval)) {
+    eig_steps = 0;
+    auto [eigvals, eigvecs] = mx::linalg::eigh(C, "L", mx::Device::cpu);
+    mx::eval({eigvals, eigvecs});
+    auto ev_c = mx::contiguous(eigvals);
+    mx::eval(ev_c);
+    const float* ev = ev_c.data<float>();
+    float min_ev = ev[0];
+    float max_ev = ev[dim - 1];
+    if (!std::isfinite(min_ev) || !std::isfinite(max_ev) || max_ev > 1e14f * std::max(eig_eps, min_ev)) {
+      return false;
+    }
+    auto clamped = mx::maximum(eigvals, mx::array(eig_eps, mx::float32));
+    D = mx::sqrt(clamped);
+    B = eigvecs;
+    auto inv_d = mx::array(1.0f, mx::float32) / D;
+    invsqrtC = mx::matmul(B * inv_d, mx::transpose(B));
+  }
+  mx::eval({mean, p_sigma, p_c, C, B, D, invsqrtC});
+  return true;
+}
+
+void adam_ascent_step(
+    mx::array& param,
+    mx::array& m,
+    mx::array& v,
+    int& t,
+    const mx::array& grad,
+    float lr,
+    float beta1,
+    float beta2,
+    float eps,
+    float min_bound,
+    float max_bound) {
+  t += 1;
+  m = mx::array(beta1, mx::float32) * m + mx::array(1.0f - beta1, mx::float32) * grad;
+  v = mx::array(beta2, mx::float32) * v + mx::array(1.0f - beta2, mx::float32) * mx::square(grad);
+  float bc1 = 1.0f - std::pow(beta1, static_cast<float>(t));
+  float bc2 = 1.0f - std::pow(beta2, static_cast<float>(t));
+  auto m_hat = m / mx::array(bc1, mx::float32);
+  auto v_hat = v / mx::array(bc2, mx::float32);
+  param = clamp_box(
+      param + mx::array(lr, mx::float32) * m_hat / (mx::sqrt(v_hat) + mx::array(eps, mx::float32)),
+      min_bound,
+      max_bound);
+  mx::eval({param, m, v});
+}
+
+} // namespace
+
+// ============================================================================
+// 1. ME-ES (Colas et al., 2020)
+// ============================================================================
+
+MeesState mees_init(const MeesConfig& config, uint64_t seed) {
+  if (config.emitter_types.empty() || config.batch_size < 2 || config.sigma <= 0.0f) {
+    throw std::invalid_argument("MeesConfig: require >= 1 emitter, batch_size >= 2, sigma > 0");
+  }
+  FastRng rng(seed ? seed : 0x9e3779b97f4a7c15ULL);
+  auto archive = map_elites_init(config.archive, rng.next_u64());
+  NoveltyConfig ncfg = config.novelty;
+  ncfg.descriptor_dim = config.archive.descriptor_dim;
+  auto novelty = novelty_init(ncfg, rng.next_u64());
+
+  int N = config.archive.num_dims;
+  std::vector<MeesEmitterSlot> slots;
+  slots.reserve(config.emitter_types.size());
+  for (auto t : config.emitter_types) {
+    slots.push_back(MeesEmitterSlot{
+        t,
+        sample_init_point(config.archive, rng),
+        mx::zeros({N}, mx::float32),
+        mx::zeros({N}, mx::float32),
+        mx::zeros({config.batch_size, N}, mx::float32),
+        0,
+        0,
+        0});
+  }
+  return MeesState{std::move(archive), std::move(novelty), std::move(slots), 0, 0, rng.s};
+}
+
+std::pair<mx::array, MeesState> mees_ask(const MeesState& state, const MeesConfig& config) {
+  MeesState next = state;
+  FastRng rng(next.rng_state);
+  int E = static_cast<int>(next.emitters.size());
+  int B = config.batch_size;
+  int N = config.archive.num_dims;
+
+  std::vector<mx::array> chunks;
+  chunks.reserve(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    auto& slot = next.emitters[static_cast<size_t>(e)];
+    std::vector<float> eps(static_cast<size_t>(B * N));
+    if (config.antithetic && B >= 2) {
+      int half = B / 2;
+      for (int i = 0; i < half; ++i) {
+        for (int d = 0; d < N; ++d) {
+          float z = rng.normal();
+          eps[static_cast<size_t>(i * N + d)] = z;
+          eps[static_cast<size_t>((i + half) * N + d)] = -z;
+        }
+      }
+      if (B % 2 == 1) {
+        for (int d = 0; d < N; ++d) eps[static_cast<size_t>((B - 1) * N + d)] = rng.normal();
+      }
+    } else {
+      for (int i = 0; i < B * N; ++i) eps[static_cast<size_t>(i)] = rng.normal();
+    }
+    auto eps_mx = mx::array(eps.data(), {B, N}, mx::float32);
+    auto sols = clamp_box(
+        slot.mean + mx::array(config.sigma, mx::float32) * eps_mx,
+        config.archive.min_bound,
+        config.archive.max_bound);
+    // Store actual realized perturbation (after any box clamping) for exact ES gradient
+    slot.last_eps = (sols - slot.mean) / mx::array(config.sigma, mx::float32);
+    chunks.push_back(sols);
+  }
+  next.rng_state = rng.s;
+  return {mx::concatenate(chunks, 0), std::move(next)};
+}
+
+std::pair<mx::array, mx::array> mees_tell_inplace(
+    MeesState& state,
+    const mx::array& solutions,
+    const mx::array& descriptors,
+    const mx::array& fitness,
+    const MeesConfig& config) {
+  int E = static_cast<int>(state.emitters.size());
+  int B = config.batch_size;
+  int N = config.archive.num_dims;
+  if (solutions.shape(0) != E * B) {
+    throw std::invalid_argument("mees_tell: solutions rows must equal num_emitters * batch_size");
+  }
+
+  // 1. Snapshot occupied archive descriptors BEFORE insertion for Colas et al. (2020) Explore ES:
+  //    Scoring each perturbation against the existing archive ONLY (excluding the emitter's own
+  //    antithetic perturbation cloud!) preserves a crisp, non-canceling novelty ES gradient!
+  bool has_explore = false;
+  for (const auto& s : state.emitters) {
+    if (s.type == MeesEmitterType::Explore) has_explore = true;
+  }
+
+  mx::array nov_all = mx::zeros({E * B}, mx::float32);
+  if (has_explore) {
+    if (state.archive.num_filled > 0) {
+      auto occ_c = mx::contiguous(state.archive.occupied);
+      auto ed_c = mx::contiguous(state.archive.elite_descriptors);
+      mx::eval({occ_c, ed_c});
+      const bool* occ = occ_c.data<bool>();
+      const float* ed = ed_c.data<float>();
+      int D = config.archive.descriptor_dim;
+      std::vector<float> ref_buf;
+      ref_buf.reserve(static_cast<size_t>(state.archive.num_filled * D));
+      for (int c = 0; c < state.archive.num_cells; ++c) {
+        if (occ[c]) {
+          ref_buf.insert(ref_buf.end(), ed + static_cast<size_t>(c * D),
+                         ed + static_cast<size_t>((c + 1) * D));
+        }
+      }
+      int R = static_cast<int>(ref_buf.size() / static_cast<size_t>(D));
+      if (R > 0) {
+        auto ref_mx = mx::array(ref_buf.data(), {R, D}, mx::float32);
+        nov_all = novelty_score_against_ref(descriptors, ref_mx, config.novelty.k);
+      }
+    } else {
+      NoveltyConfig ncfg = config.novelty;
+      ncfg.descriptor_dim = config.archive.descriptor_dim;
+      auto [nv, _] = novelty_update_inplace(state.novelty, descriptors, ncfg, fitness);
+      nov_all = nv;
+    }
+  }
+
+  // 2. Insert all evaluated solutions into MAP-Elites archive
+  auto ins = map_elites_insert_detailed(state.archive, solutions, descriptors, fitness, config.archive);
+
+  auto fit_flat = mx::reshape(mx::astype(fitness, mx::float32), {E * B});
+  FastRng rng(state.rng_state);
+
+  // 3. Step each ES emitter with rank-shaped OpenAI-ES + Adam, restarting periodically at an archive elite
+  for (int e = 0; e < E; ++e) {
+    auto& slot = state.emitters[static_cast<size_t>(e)];
+    int s0 = e * B;
+    int s1 = s0 + B;
+    auto score_e = (slot.type == MeesEmitterType::Explore)
+                       ? mx::slice(nov_all, {s0}, {s1}, {1})
+                       : mx::slice(fit_flat, {s0}, {s1}, {1});
+    auto shaped = centered_rank_shaping(score_e);  // (B,)
+    // ES ascent gradient: (1 / (B * sigma)) * sum_i shaped_i * eps_i
+    auto grad = mx::matmul(shaped, slot.last_eps) /
+                mx::array(static_cast<float>(B) * config.sigma, mx::float32);
+    adam_ascent_step(
+        slot.mean, slot.adam_m, slot.adam_v, slot.adam_t, grad,
+        config.lr, config.adam_beta1, config.adam_beta2, config.adam_eps,
+        config.archive.min_bound, config.archive.max_bound);
+
+    slot.steps_since_restart += 1;
+    if (config.steps_per_restart > 0 && slot.steps_since_restart >= config.steps_per_restart &&
+        state.archive.num_filled > 0) {
+      slot.mean = sample_archive_elite_or_init(state.archive, config.archive, rng);
+      slot.adam_m = mx::zeros({N}, mx::float32);
+      slot.adam_v = mx::zeros({N}, mx::float32);
+      slot.adam_t = 0;
+      slot.steps_since_restart = 0;
+      slot.restarts += 1;
+      state.total_restarts += 1;
+    }
+  }
+
+  state.generation += 1;
+  state.rng_state = rng.s;
+  return {ins.cells, ins.inserted};
+}
+
+// ============================================================================
+// 2 & 3. CMA-ME (Fontaine et al., 2020) & CMA-MAE (Fontaine & Nikolaidis, 2023)
+// ============================================================================
+
+namespace {
+
+CmaEmitterSlot make_fresh_cma_slot(
+    CmaEmitterType type,
+    const mx::array& mean,
+    const CmaQdConfig& cfg,
+    FastRng& rng) {
+  int N = cfg.archive.num_dims;
+  int D = cfg.archive.descriptor_dim;
+  auto eye = mx::eye(N, mx::float32);
+  return CmaEmitterSlot{
+      type,
+      mean,
+      cfg.sigma0,
+      mx::zeros({N}, mx::float32),
+      mx::zeros({N}, mx::float32),
+      eye,
+      eye,
+      mx::ones({N}, mx::float32),
+      eye,
+      sample_unit_dir(D, rng),
+      0,
+      0,
+      0,
+      0};
+}
+
+} // namespace
+
+CmaQdState cma_qd_init(const CmaQdConfig& config, uint64_t seed) {
+  if (config.emitter_types.empty() || config.batch_size < 2 || config.sigma0 <= 0.0f) {
+    throw std::invalid_argument("CmaQdConfig: require >= 1 emitter, batch_size >= 2, sigma0 > 0");
+  }
+  FastRng rng(seed ? seed : 0x9e3779b97f4a7c15ULL);
+  auto archive = map_elites_init(config.archive, rng.next_u64());
+  std::vector<CmaEmitterSlot> slots;
+  slots.reserve(config.emitter_types.size());
+  for (auto t : config.emitter_types) {
+    slots.push_back(make_fresh_cma_slot(t, sample_init_point(config.archive, rng), config, rng));
+  }
+  return CmaQdState{std::move(archive), std::move(slots), 0, 0, rng.s};
+}
+
+std::pair<mx::array, CmaQdState> cma_qd_ask(const CmaQdState& state, const CmaQdConfig& config) {
+  CmaQdState next = state;
+  FastRng rng(next.rng_state);
+  int E = static_cast<int>(next.emitters.size());
+  int B = config.batch_size;
+  int N = config.archive.num_dims;
+
+  std::vector<mx::array> chunks;
+  chunks.reserve(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    const auto& slot = next.emitters[static_cast<size_t>(e)];
+    std::vector<float> z_buf(static_cast<size_t>(B * N));
+    for (int i = 0; i < B * N; ++i) z_buf[static_cast<size_t>(i)] = rng.normal();
+    auto z = mx::array(z_buf.data(), {B, N}, mx::float32);
+    auto y = mx::matmul(z * slot.D, mx::transpose(slot.B));
+    auto sols = clamp_box(
+        slot.mean + mx::array(slot.sigma, mx::float32) * y,
+        config.archive.min_bound,
+        config.archive.max_bound);
+    chunks.push_back(sols);
+  }
+  next.rng_state = rng.s;
+  return {mx::concatenate(chunks, 0), std::move(next)};
+}
+
+std::pair<mx::array, mx::array> cma_qd_tell_inplace(
+    CmaQdState& state,
+    const mx::array& solutions,
+    const mx::array& descriptors,
+    const mx::array& fitness,
+    const CmaQdConfig& config) {
+  int E = static_cast<int>(state.emitters.size());
+  int B = config.batch_size;
+  int N = config.archive.num_dims;
+  int D = config.archive.descriptor_dim;
+  if (solutions.shape(0) != E * B) {
+    throw std::invalid_argument("cma_qd_tell: solutions rows must equal num_emitters * batch_size");
+  }
+
+  auto ins = map_elites_insert_detailed(state.archive, solutions, descriptors, fitness, config.archive);
+
+  auto sol_c = mx::contiguous(mx::astype(solutions, mx::float32));
+  auto desc_c = mx::contiguous(mx::astype(descriptors, mx::float32));
+  auto fit_c = mx::contiguous(mx::reshape(mx::astype(fitness, mx::float32), {E * B}));
+  auto st_c = mx::contiguous(ins.status);
+  auto dl_c = mx::contiguous(ins.delta);
+  auto in_c = mx::contiguous(ins.inserted);
+  mx::eval({sol_c, desc_c, fit_c, st_c, dl_c, in_c});
+
+  const float* sp = sol_c.data<float>();
+  const float* dp = desc_c.data<float>();
+  const float* fp = fit_c.data<float>();
+  const int32_t* stp = st_c.data<int32_t>();
+  const float* dlp = dl_c.data<float>();
+  const bool* inp = in_c.data<bool>();
+
+  bool annealing = (config.archive.archive_lr < 1.0f);
+  FastRng rng(state.rng_state);
+
+  for (int e = 0; e < E; ++e) {
+    auto& slot = state.emitters[static_cast<size_t>(e)];
+    int s0 = e * B;
+    std::vector<int> accepted;
+    accepted.reserve(static_cast<size_t>(B));
+    bool any_true_elite = false;
+    float max_delta = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < B; ++i) {
+      if (stp[s0 + i] > 0) {
+        accepted.push_back(s0 + i);
+        if (dlp[s0 + i] > max_delta) max_delta = dlp[s0 + i];
+      }
+      if (inp[s0 + i]) any_true_elite = true;
+    }
+
+    auto do_restart = [&]() {
+      int prev_r = slot.restarts;
+      auto start_pt = sample_archive_elite_or_init(state.archive, config.archive, rng);
+      slot = make_fresh_cma_slot(slot.type, start_pt, config, rng);
+      slot.restarts = prev_r + 1;
+      state.total_restarts += 1;
+    };
+
+    if (any_true_elite) {
+      slot.no_elite_steps = 0;
+    } else {
+      slot.no_elite_steps += 1;
+    }
+
+    bool stagnant = annealing && config.stagnation_steps > 0 &&
+                    slot.no_elite_steps >= config.stagnation_steps;
+    bool flat_delta = annealing && slot.step_count >= 5 && max_delta < config.tol_fun;
+    if (accepted.empty() || stagnant || flat_delta) {
+      if (config.restart_on_empty) do_restart();
+      continue;
+    }
+
+    // Rank accepted candidates according to emitter type (CMA-ME 2-tier vs CMA-MAE annealed)
+    if (slot.type == CmaEmitterType::Improvement) {
+      if (annealing) {
+        // CMA-MAE (Fontaine & Nikolaidis 2023): single-tier ranking by annealed improvement f - t_c
+        std::sort(accepted.begin(), accepted.end(), [&](int a, int b) { return dlp[a] > dlp[b]; });
+      } else {
+        // CMA-ME (Fontaine et al. 2020): 2-tier ranking (new cells first, then delta desc)
+        std::sort(accepted.begin(), accepted.end(), [&](int a, int b) {
+          if (stp[a] != stp[b]) return stp[a] > stp[b];
+          return dlp[a] > dlp[b];
+        });
+      }
+    } else if (slot.type == CmaEmitterType::Optimizing) {
+      std::sort(accepted.begin(), accepted.end(), [&](int a, int b) { return fp[a] > fp[b]; });
+    } else {  // RandomDirection
+      auto rd_c = mx::contiguous(slot.rand_dir);
+      mx::eval(rd_c);
+      const float* rd = rd_c.data<float>();
+      std::vector<float> proj(static_cast<size_t>(B), 0.0f);
+      for (int idx : accepted) {
+        float p = 0.0f;
+        for (int d = 0; d < D; ++d) p += dp[static_cast<size_t>(idx * D + d)] * rd[d];
+        proj[static_cast<size_t>(idx - s0)] = p;
+      }
+      std::sort(accepted.begin(), accepted.end(), [&](int a, int b) {
+        if (!annealing && stp[a] != stp[b]) return stp[a] > stp[b];
+        return proj[static_cast<size_t>(a - s0)] > proj[static_cast<size_t>(b - s0)];
+      });
+    }
+
+    // Canonical Hansen (2016) / Fontaine & Nikolaidis (2023): select at most top lambda/2 parents
+    // (critical for CMA-MAE where all lambda candidates can exceed soft threshold t_c!)
+    int mu = std::min(static_cast<int>(accepted.size()), std::max(1, B / 2));
+    std::vector<float> x_rank(static_cast<size_t>(mu * N));
+    for (int i = 0; i < mu; ++i) {
+      std::copy_n(sp + static_cast<size_t>(accepted[static_cast<size_t>(i)] * N), N,
+                  x_rank.data() + static_cast<size_t>(i * N));
+    }
+    auto x_mx = mx::array(x_rank.data(), {mu, N}, mx::float32);
+    auto y_ranked = (x_mx - slot.mean) / mx::array(slot.sigma, mx::float32);
+
+    bool ok = cma_update_from_ranked_y(
+        slot.mean, slot.sigma, slot.p_sigma, slot.p_c, slot.C, slot.B, slot.D, slot.invsqrtC,
+        y_ranked, slot.step_count, slot.eig_steps, config.eig_interval,
+        config.sigma_min, config.sigma_max, config.eig_eps, /*update_mean=*/true);
+    if (!ok) {
+      do_restart();
+    } else {
+      slot.mean = clamp_box(slot.mean, config.archive.min_bound, config.archive.max_bound);
+    }
+  }
+
+  state.generation += 1;
+  state.rng_state = rng.s;
+  return {ins.cells, ins.inserted};
+}
+
+// ============================================================================
+// 4. CMA-MEGA (Fontaine & Nikolaidis, 2021 NeurIPS) & CMA-MAEGA (2023)
+// ============================================================================
+
+namespace {
+
+CmaMegaEmitterSlot make_fresh_mega_slot(
+    const mx::array& theta,
+    const CmaMegaConfig& cfg) {
+  int N = cfg.archive.num_dims;
+  int K = cfg.archive.descriptor_dim + 1;  // coefficient dim = 1 + D
+  auto eye_k = mx::eye(K, mx::float32);
+  return CmaMegaEmitterSlot{
+      theta,
+      mx::zeros({N}, mx::float32),
+      mx::zeros({N}, mx::float32),
+      0,
+      mx::zeros({K}, mx::float32),
+      cfg.sigma_g,
+      mx::zeros({K}, mx::float32),
+      mx::zeros({K}, mx::float32),
+      eye_k,
+      eye_k,
+      mx::ones({K}, mx::float32),
+      eye_k,
+      mx::zeros({cfg.batch_size, K}, mx::float32),
+      mx::zeros({K, N}, mx::float32),
+      0,
+      0};
+}
+
+} // namespace
+
+CmaMegaState cma_mega_init(const CmaMegaConfig& config, uint64_t seed) {
+  if (config.num_emitters <= 0 || config.batch_size < 2 || config.sigma_g <= 0.0f) {
+    throw std::invalid_argument("CmaMegaConfig: require num_emitters > 0, batch_size >= 2, sigma_g > 0");
+  }
+  FastRng rng(seed ? seed : 0x9e3779b97f4a7c15ULL);
+  auto archive = map_elites_init(config.archive, rng.next_u64());
+  std::vector<CmaMegaEmitterSlot> slots;
+  slots.reserve(static_cast<size_t>(config.num_emitters));
+  for (int e = 0; e < config.num_emitters; ++e) {
+    slots.push_back(make_fresh_mega_slot(sample_init_point(config.archive, rng), config));
+  }
+  return CmaMegaState{std::move(archive), std::move(slots), 0, 0, rng.s};
+}
+
+mx::array cma_mega_solution_points(const CmaMegaState& state) {
+  std::vector<mx::array> pts;
+  pts.reserve(state.emitters.size());
+  for (const auto& s : state.emitters) {
+    pts.push_back(mx::expand_dims(s.theta, 0));
+  }
+  return mx::concatenate(pts, 0);
+}
+
+std::pair<mx::array, CmaMegaState> cma_mega_ask(
+    const CmaMegaState& state,
+    const mx::array& grad_f,
+    const mx::array& jac_bd,
+    const CmaMegaConfig& config) {
+  int E = static_cast<int>(state.emitters.size());
+  int N = config.archive.num_dims;
+  int D = config.archive.descriptor_dim;
+  int K = D + 1;
+  int B = config.batch_size;
+  if (grad_f.ndim() != 2 || grad_f.shape(0) != E || grad_f.shape(1) != N) {
+    throw std::invalid_argument("cma_mega_ask: grad_f must have shape (num_emitters, num_dims)");
+  }
+  if (jac_bd.ndim() != 3 || jac_bd.shape(0) != E || jac_bd.shape(1) != D || jac_bd.shape(2) != N) {
+    throw std::invalid_argument("cma_mega_ask: jac_bd must have shape (num_emitters, descriptor_dim, num_dims)");
+  }
+
+  CmaMegaState next = state;
+  FastRng rng(next.rng_state);
+  auto gf = mx::astype(grad_f, mx::float32);
+  auto jb = mx::astype(jac_bd, mx::float32);
+
+  std::vector<mx::array> chunks;
+  chunks.reserve(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    auto& slot = next.emitters[static_cast<size_t>(e)];
+    // Stack [grad_f[e]; jac_bd[e]] -> (D+1, N) and normalize each gradient row
+    auto g0 = mx::slice(gf, {e, 0}, {e + 1, N}, {1, 1});         // (1, N)
+    auto gm = mx::squeeze(mx::slice(jb, {e, 0, 0}, {e + 1, D, N}, {1, 1, 1}), 0);  // (D, N)
+    auto G = mx::concatenate({g0, gm}, 0);  // (K, N)
+    if (config.normalize_grads) {
+      auto norms = mx::sqrt(mx::sum(mx::square(G), std::vector<int>{1}, true) +
+                            mx::array(config.grad_eps * config.grad_eps, mx::float32));
+      G = G / norms;
+    }
+
+    // Sample B coefficient vectors c ~ N(0, sigma^2 C) in R^(D+1), forcing c_0 = |c_0| >= 0
+    std::vector<float> z_buf(static_cast<size_t>(B * K));
+    for (int i = 0; i < B * K; ++i) z_buf[static_cast<size_t>(i)] = rng.normal();
+    auto z = mx::array(z_buf.data(), {B, K}, mx::float32);
+    auto c_raw = slot.coeff_mean + mx::array(slot.sigma, mx::float32) *
+                                       mx::matmul(z * slot.D, mx::transpose(slot.B));
+    // Enforce non-negative objective coefficient c_0 = |c_0| (Fontaine & Nikolaidis 2021 Alg. 1)
+    auto c0 = mx::abs(mx::slice(c_raw, {0, 0}, {B, 1}, {1, 1}));
+    auto cm = mx::slice(c_raw, {0, 1}, {B, K}, {1, 1});
+    auto coeffs = mx::concatenate({c0, cm}, 1);  // (B, K)
+
+    // Gradient Arborescence: theta^(i) = theta + sum_k c_k^(i) * g_hat_k
+    auto branches = clamp_box(
+        slot.theta + mx::matmul(coeffs, G),
+        config.archive.min_bound,
+        config.archive.max_bound);
+
+    slot.last_coeffs = coeffs;
+    slot.last_norm_grads = G;
+    chunks.push_back(branches);
+  }
+  next.rng_state = rng.s;
+  return {mx::concatenate(chunks, 0), std::move(next)};
+}
+
+std::pair<mx::array, mx::array> cma_mega_tell_inplace(
+    CmaMegaState& state,
+    const mx::array& branches,
+    const mx::array& descriptors,
+    const mx::array& fitness,
+    const CmaMegaConfig& config) {
+  int E = static_cast<int>(state.emitters.size());
+  int B = config.batch_size;
+  int K = config.archive.descriptor_dim + 1;
+  if (branches.shape(0) != E * B) {
+    throw std::invalid_argument("cma_mega_tell: branches rows must equal num_emitters * batch_size");
+  }
+
+  auto ins = map_elites_insert_detailed(state.archive, branches, descriptors, fitness, config.archive);
+  auto st_c = mx::contiguous(ins.status);
+  auto dl_c = mx::contiguous(ins.delta);
+  mx::eval({st_c, dl_c});
+  const int32_t* stp = st_c.data<int32_t>();
+  const float* dlp = dl_c.data<float>();
+
+  bool annealing = (config.archive.archive_lr < 1.0f);
+  FastRng rng(state.rng_state);
+
+  for (int e = 0; e < E; ++e) {
+    auto& slot = state.emitters[static_cast<size_t>(e)];
+    int s0 = e * B;
+    std::vector<int> accepted;
+    accepted.reserve(static_cast<size_t>(B));
+    for (int i = 0; i < B; ++i) {
+      if (stp[s0 + i] > 0) accepted.push_back(i);  // local index in [0, B)
+    }
+
+    auto do_restart = [&]() {
+      int prev_r = slot.restarts;
+      auto start_pt = sample_archive_elite_or_init(state.archive, config.archive, rng);
+      slot = make_fresh_mega_slot(start_pt, config);
+      slot.restarts = prev_r + 1;
+      state.total_restarts += 1;
+    };
+
+    if (accepted.empty()) {
+      do_restart();
+      continue;
+    }
+
+    // Rank accepted branches (CMA-MEGA 2-tier or CMA-MAEGA annealed delta)
+    if (annealing) {
+      std::sort(accepted.begin(), accepted.end(), [&](int a, int b) {
+        return dlp[s0 + a] > dlp[s0 + b];
+      });
+    } else {
+      std::sort(accepted.begin(), accepted.end(), [&](int a, int b) {
+        if (stp[s0 + a] != stp[s0 + b]) return stp[s0 + a] > stp[s0 + b];
+        return dlp[s0 + a] > dlp[s0 + b];
+      });
+    }
+
+    // Select at most top lambda/2 branches (critical for CMA-MAEGA with soft thresholds!)
+    int mu = std::min(static_cast<int>(accepted.size()), std::max(1, B / 2));
+    auto lc_c = mx::contiguous(slot.last_coeffs);
+    mx::eval(lc_c);
+    const float* lcp = lc_c.data<float>();
+
+    std::vector<float> c_rank(static_cast<size_t>(mu * K));
+    for (int i = 0; i < mu; ++i) {
+      std::copy_n(lcp + static_cast<size_t>(accepted[static_cast<size_t>(i)] * K), K,
+                  c_rank.data() + static_cast<size_t>(i * K));
+    }
+    auto c_mx = mx::array(c_rank.data(), {mu, K}, mx::float32);
+
+    // 1. Recombination-weighted directional gradient step + Adam update on emitter solution point theta
+    auto [w_vec, _] = cma_log_weights(mu);
+    auto weights = mx::array(w_vec.data(), {mu}, mx::float32);
+    auto c_step = mx::matmul(weights, c_mx);                     // (K,)
+    auto g_step = mx::matmul(c_step, slot.last_norm_grads);      // (N,)
+    adam_ascent_step(
+        slot.theta, slot.adam_m, slot.adam_v, slot.adam_t, g_step,
+        config.lr, config.adam_beta1, config.adam_beta2, config.adam_eps,
+        config.archive.min_bound, config.archive.max_bound);
+
+    // 2. Update the (D+1)-D CMA-ES covariance & step size (mean kept centered at 0 per Alg. 1!)
+    auto y_ranked = (c_mx - slot.coeff_mean) / mx::array(slot.sigma, mx::float32);
+    int eig_steps = 0;
+    bool ok = cma_update_from_ranked_y(
+        slot.coeff_mean, slot.sigma, slot.p_sigma, slot.p_c, slot.C, slot.B, slot.D, slot.invsqrtC,
+        y_ranked, slot.step_count, eig_steps, /*eig_interval=*/1,
+        config.sigma_min, config.sigma_max, 1e-12f, /*update_mean=*/false);
+    if (!ok) {
+      do_restart();
+    }
+  }
+
+  state.generation += 1;
+  state.rng_state = rng.s;
+  return {ins.cells, ins.inserted};
+}
+
+} // namespace mane

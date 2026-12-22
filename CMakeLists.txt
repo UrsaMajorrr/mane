@@ -37,6 +37,8 @@ add_library(
   csrc/mane/cppn.cpp
   csrc/mane/robots.cpp
   csrc/mane/novelty.cpp
+  csrc/mane/map_elites.cpp
+  csrc/mane/qd_emitters.cpp
 )
 target_include_directories(mane_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
 target_link_libraries(mane_core PUBLIC mlx)

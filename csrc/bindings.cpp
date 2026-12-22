@@ -12,6 +12,8 @@
 #include "mane/hypernetwork.hpp"
 #include "mane/neat.hpp"
 #include "mane/novelty.hpp"
+#include "mane/map_elites.hpp"
+#include "mane/qd_emitters.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -959,4 +961,263 @@ NB_MODULE(_core, m) {
       nb::arg("descriptors"),
       nb::arg("config"),
       nb::arg("fitness") = nb::none());
+  m.def(
+      "nsga2_rank_and_crowding",
+      &mane::nsga2_rank_and_crowding,
+      nb::arg("obj1"),
+      nb::arg("obj2"));
+
+  // Standalone Quality-Diversity NSLC (Lehman & Stanley, 2011 GECCO)
+  nb::class_<mane::NslcConfig>(m, "NslcConfig")
+      .def(nb::init<>())
+      .def_rw("num_dims", &mane::NslcConfig::num_dims)
+      .def_rw("descriptor_dim", &mane::NslcConfig::descriptor_dim)
+      .def_rw("popsize", &mane::NslcConfig::popsize)
+      .def_rw("k", &mane::NslcConfig::k)
+      .def_rw("init_mean", &mane::NslcConfig::init_mean)
+      .def_rw("init_sigma", &mane::NslcConfig::init_sigma)
+      .def_rw("iso_sigma", &mane::NslcConfig::iso_sigma)
+      .def_rw("line_sigma", &mane::NslcConfig::line_sigma)
+      .def_rw("archive_sample_rate", &mane::NslcConfig::archive_sample_rate)
+      .def_rw("min_bound", &mane::NslcConfig::min_bound)
+      .def_rw("max_bound", &mane::NslcConfig::max_bound)
+      .def_rw("threshold_init", &mane::NslcConfig::threshold_init)
+      .def_rw("threshold_min", &mane::NslcConfig::threshold_min)
+      .def_rw("threshold_max", &mane::NslcConfig::threshold_max)
+      .def_rw("threshold_inc", &mane::NslcConfig::threshold_inc)
+      .def_rw("threshold_dec", &mane::NslcConfig::threshold_dec)
+      .def_rw("target_add_high", &mane::NslcConfig::target_add_high)
+      .def_rw("adjust_gens", &mane::NslcConfig::adjust_gens)
+      .def_rw("local_radius", &mane::NslcConfig::local_radius)
+      .def_rw("local_radius_ratio", &mane::NslcConfig::local_radius_ratio)
+      .def_rw("max_archive_size", &mane::NslcConfig::max_archive_size)
+      .def_rw("max_add_per_gen", &mane::NslcConfig::max_add_per_gen);
+
+  nb::class_<mane::NslcState>(m, "NslcState")
+      .def_ro("pop_params", &mane::NslcState::pop_params)
+      .def_ro("pop_descriptors", &mane::NslcState::pop_descriptors)
+      .def_ro("pop_fitness", &mane::NslcState::pop_fitness)
+      .def_ro("pop_novelty", &mane::NslcState::pop_novelty)
+      .def_ro("pop_local_comp", &mane::NslcState::pop_local_comp)
+      .def_ro("pop_rank", &mane::NslcState::pop_rank)
+      .def_ro("pop_crowding", &mane::NslcState::pop_crowding)
+      .def_ro("archive_params", &mane::NslcState::archive_params)
+      .def_ro("archive_descriptors", &mane::NslcState::archive_descriptors)
+      .def_ro("archive_fitness", &mane::NslcState::archive_fitness)
+      .def_ro("best_params", &mane::NslcState::best_params)
+      .def_ro("best_descriptor", &mane::NslcState::best_descriptor)
+      .def_ro("best_fitness", &mane::NslcState::best_fitness)
+      .def_ro("archive_size", &mane::NslcState::archive_size)
+      .def_ro("threshold", &mane::NslcState::threshold)
+      .def_ro("gens_since_add", &mane::NslcState::gens_since_add)
+      .def_ro("total_added", &mane::NslcState::total_added)
+      .def_ro("total_replaced", &mane::NslcState::total_replaced)
+      .def_ro("pareto_front_size", &mane::NslcState::pareto_front_size)
+      .def_ro("generation", &mane::NslcState::generation)
+      .def_ro("initialized", &mane::NslcState::initialized);
+
+  m.def("nslc_init", &mane::nslc_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("nslc_ask", &mane::nslc_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "nslc_tell",
+      &mane::nslc_tell,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+  m.def(
+      "nslc_tell_inplace",
+      &mane::nslc_tell_inplace,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // MAP-Elites & CVT-MAP-Elites (Mouret & Clune, 2015; Vassiliades et al., 2018)
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::MapElitesMode>(m, "MapElitesMode")
+      .value("Grid", mane::MapElitesMode::Grid)
+      .value("CVT", mane::MapElitesMode::CVT);
+
+  nb::class_<mane::MapElitesConfig>(m, "MapElitesConfig")
+      .def(nb::init<>())
+      .def_rw("num_dims", &mane::MapElitesConfig::num_dims)
+      .def_rw("descriptor_dim", &mane::MapElitesConfig::descriptor_dim)
+      .def_rw("batch_size", &mane::MapElitesConfig::batch_size)
+      .def_rw("mode", &mane::MapElitesConfig::mode)
+      .def_rw("grid_shape", &mane::MapElitesConfig::grid_shape)
+      .def_rw("num_centroids", &mane::MapElitesConfig::num_centroids)
+      .def_rw("cvt_samples", &mane::MapElitesConfig::cvt_samples)
+      .def_rw("cvt_iters", &mane::MapElitesConfig::cvt_iters)
+      .def_rw("bd_min", &mane::MapElitesConfig::bd_min)
+      .def_rw("bd_max", &mane::MapElitesConfig::bd_max)
+      .def_rw("init_batches", &mane::MapElitesConfig::init_batches)
+      .def_rw("init_mean", &mane::MapElitesConfig::init_mean)
+      .def_rw("init_sigma", &mane::MapElitesConfig::init_sigma)
+      .def_rw("iso_sigma", &mane::MapElitesConfig::iso_sigma)
+      .def_rw("line_sigma", &mane::MapElitesConfig::line_sigma)
+      .def_rw("min_bound", &mane::MapElitesConfig::min_bound)
+      .def_rw("max_bound", &mane::MapElitesConfig::max_bound)
+      .def_rw("use_curiosity", &mane::MapElitesConfig::use_curiosity)
+      .def_rw("qd_score_offset", &mane::MapElitesConfig::qd_score_offset)
+      .def_rw("archive_lr", &mane::MapElitesConfig::archive_lr)
+      .def_rw("threshold_min", &mane::MapElitesConfig::threshold_min);
+
+  nb::class_<mane::MapElitesState>(m, "MapElitesState")
+      .def_ro("elite_params", &mane::MapElitesState::elite_params)
+      .def_ro("elite_descriptors", &mane::MapElitesState::elite_descriptors)
+      .def_ro("elite_fitness", &mane::MapElitesState::elite_fitness)
+      .def_ro("occupied", &mane::MapElitesState::occupied)
+      .def_ro("curiosity", &mane::MapElitesState::curiosity)
+      .def_ro("centroids", &mane::MapElitesState::centroids)
+      .def_ro("thresholds", &mane::MapElitesState::thresholds)
+      .def_ro("best_params", &mane::MapElitesState::best_params)
+      .def_ro("best_descriptor", &mane::MapElitesState::best_descriptor)
+      .def_ro("best_fitness", &mane::MapElitesState::best_fitness)
+      .def_ro("num_cells", &mane::MapElitesState::num_cells)
+      .def_ro("num_filled", &mane::MapElitesState::num_filled)
+      .def_ro("coverage", &mane::MapElitesState::coverage)
+      .def_ro("qd_score", &mane::MapElitesState::qd_score)
+      .def_ro("total_added", &mane::MapElitesState::total_added)
+      .def_ro("total_improved", &mane::MapElitesState::total_improved)
+      .def_ro("generation", &mane::MapElitesState::generation);
+
+  m.def("map_elites_init", &mane::map_elites_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def(
+      "map_elites_assign_cells",
+      &mane::map_elites_assign_cells,
+      nb::arg("descriptors"),
+      nb::arg("state"),
+      nb::arg("config"));
+  m.def("map_elites_ask", &mane::map_elites_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "map_elites_tell",
+      &mane::map_elites_tell,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+  m.def(
+      "map_elites_tell_inplace",
+      &mane::map_elites_tell_inplace,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // ME-ES (2020), CMA-ME (2020), CMA-MAE (2023), CMA-MEGA / CMA-MAEGA (2021/2023)
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::MeesEmitterType>(m, "MeesEmitterType")
+      .value("Fitness", mane::MeesEmitterType::Fitness)
+      .value("Explore", mane::MeesEmitterType::Explore);
+
+  nb::class_<mane::MeesConfig>(m, "MeesConfig")
+      .def(nb::init<>())
+      .def_rw("archive", &mane::MeesConfig::archive)
+      .def_rw("novelty", &mane::MeesConfig::novelty)
+      .def_rw("emitter_types", &mane::MeesConfig::emitter_types)
+      .def_rw("batch_size", &mane::MeesConfig::batch_size)
+      .def_rw("sigma", &mane::MeesConfig::sigma)
+      .def_rw("lr", &mane::MeesConfig::lr)
+      .def_rw("adam_beta1", &mane::MeesConfig::adam_beta1)
+      .def_rw("adam_beta2", &mane::MeesConfig::adam_beta2)
+      .def_rw("adam_eps", &mane::MeesConfig::adam_eps)
+      .def_rw("steps_per_restart", &mane::MeesConfig::steps_per_restart)
+      .def_rw("antithetic", &mane::MeesConfig::antithetic);
+
+  nb::class_<mane::MeesState>(m, "MeesState")
+      .def_ro("archive", &mane::MeesState::archive)
+      .def_ro("novelty", &mane::MeesState::novelty)
+      .def_ro("total_restarts", &mane::MeesState::total_restarts)
+      .def_ro("generation", &mane::MeesState::generation);
+
+  m.def("mees_init", &mane::mees_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("mees_ask", &mane::mees_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "mees_tell_inplace",
+      &mane::mees_tell_inplace,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  nb::enum_<mane::CmaEmitterType>(m, "CmaEmitterType")
+      .value("Improvement", mane::CmaEmitterType::Improvement)
+      .value("Optimizing", mane::CmaEmitterType::Optimizing)
+      .value("RandomDirection", mane::CmaEmitterType::RandomDirection);
+
+  nb::class_<mane::CmaQdConfig>(m, "CmaQdConfig")
+      .def(nb::init<>())
+      .def_rw("archive", &mane::CmaQdConfig::archive)
+      .def_rw("emitter_types", &mane::CmaQdConfig::emitter_types)
+      .def_rw("batch_size", &mane::CmaQdConfig::batch_size)
+      .def_rw("sigma0", &mane::CmaQdConfig::sigma0)
+      .def_rw("sigma_min", &mane::CmaQdConfig::sigma_min)
+      .def_rw("sigma_max", &mane::CmaQdConfig::sigma_max)
+      .def_rw("eig_eps", &mane::CmaQdConfig::eig_eps)
+      .def_rw("eig_interval", &mane::CmaQdConfig::eig_interval)
+      .def_rw("restart_on_empty", &mane::CmaQdConfig::restart_on_empty)
+      .def_rw("tol_fun", &mane::CmaQdConfig::tol_fun)
+      .def_rw("stagnation_steps", &mane::CmaQdConfig::stagnation_steps);
+
+  nb::class_<mane::CmaQdState>(m, "CmaQdState")
+      .def_ro("archive", &mane::CmaQdState::archive)
+      .def_ro("total_restarts", &mane::CmaQdState::total_restarts)
+      .def_ro("generation", &mane::CmaQdState::generation);
+
+  m.def("cma_qd_init", &mane::cma_qd_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("cma_qd_ask", &mane::cma_qd_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "cma_qd_tell_inplace",
+      &mane::cma_qd_tell_inplace,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  nb::class_<mane::CmaMegaConfig>(m, "CmaMegaConfig")
+      .def(nb::init<>())
+      .def_rw("archive", &mane::CmaMegaConfig::archive)
+      .def_rw("num_emitters", &mane::CmaMegaConfig::num_emitters)
+      .def_rw("batch_size", &mane::CmaMegaConfig::batch_size)
+      .def_rw("sigma_g", &mane::CmaMegaConfig::sigma_g)
+      .def_rw("lr", &mane::CmaMegaConfig::lr)
+      .def_rw("adam_beta1", &mane::CmaMegaConfig::adam_beta1)
+      .def_rw("adam_beta2", &mane::CmaMegaConfig::adam_beta2)
+      .def_rw("adam_eps", &mane::CmaMegaConfig::adam_eps)
+      .def_rw("grad_eps", &mane::CmaMegaConfig::grad_eps)
+      .def_rw("normalize_grads", &mane::CmaMegaConfig::normalize_grads)
+      .def_rw("sigma_min", &mane::CmaMegaConfig::sigma_min)
+      .def_rw("sigma_max", &mane::CmaMegaConfig::sigma_max);
+
+  nb::class_<mane::CmaMegaState>(m, "CmaMegaState")
+      .def_ro("archive", &mane::CmaMegaState::archive)
+      .def_ro("total_restarts", &mane::CmaMegaState::total_restarts)
+      .def_ro("generation", &mane::CmaMegaState::generation);
+
+  m.def("cma_mega_init", &mane::cma_mega_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("cma_mega_solution_points", &mane::cma_mega_solution_points, nb::arg("state"));
+  m.def(
+      "cma_mega_ask",
+      &mane::cma_mega_ask,
+      nb::arg("state"),
+      nb::arg("grad_f"),
+      nb::arg("jac_bd"),
+      nb::arg("config"));
+  m.def(
+      "cma_mega_tell_inplace",
+      &mane::cma_mega_tell_inplace,
+      nb::arg("state"),
+      nb::arg("branches"),
+      nb::arg("descriptors"),
+      nb::arg("fitness"),
+      nb::arg("config"));
 }
