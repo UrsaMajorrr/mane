@@ -24,10 +24,13 @@ A minimal, high-performance neuroevolution library for Apple Silicon built with 
 <p align="center">
   <img src="assets/hypernetworks_showcase.gif" width="98%" alt="HyperNetworks, 2D DCT Compressed Network Search, DPPN, and Dynamic HyperRNN on Metal GPU" />
 </p>
+<p align="center">
+  <img src="assets/robots_showcase.gif" width="98%" alt="Fused Metal Robot Environments: MazeRobot, PlanarWalker Quadruped, and 8-DOF OctopusArm" />
+</p>
 
 - **C++20 + JIT Metal Functional Core (`csrc/mane/`)**: Pure functional `init` / `ask` / `tell` strategies (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`), **NEAT** (Stanley & Miikkulainen 2002 topology-evolving networks with global innovation tracking, speciation, and topologically-sorted CSR Metal evaluation), **HyperNEAT** (Stanley et al. 2009 geometric CPPN-to-substrate encoding with single-dispatch Metal decoding, LEO gating, and zero-shot resolution scaling), **ES-HyperNEAT** (Risi & Stanley 2010/2012 adaptive quadtree hidden-neuron discovery with variance & band pruning compiled directly into variable-topology Metal CSR batches), **Multiagent HyperNEAT** (D'Ambrosio & Stanley 2008/2013 single-CPPN heterogeneous team encoding over 3D `(x, y, z)` stacked & coupled team substrates with zero-shot team-size scaling and a **513K+ episodes/sec** Metal Cooperative Pursuit engine), **HyperNetworks & Dynamic Indirect Encodings** (Ha, Dai & Le 2016 chunked & context-conditioned `HyperNetwork` and dynamic fast-weight `HyperRNN`, Koutník et al. 2010 2D/1D IDCT `DCTEncoder` Compressed Network Search, and Fernando et al. 2016 MLX-differentiable `DPPN`), **CPPN** (standalone compositional pattern producing networks with 11 geometric basis activations and a **1.56B–2.02B px/sec** zero-coordinate-buffer 2D Metal renderer), fused Metal kernels (`mlx::core::fast::metal_kernel` with transparent CPU fallback), black-box optimization suite (Sphere, Rosenbrock, Rastrigin), and single-dispatch Metal CartPole rollout engines (**1.34B env steps/sec** for MLPs, **64.5M env steps/sec** for HyperNEAT).
 - **Zero-Copy Python Bindings (`csrc/bindings.cpp`)**: Built with `nanobind` sharing MLX's `NB_DOMAIN mlx` so `mlx::core::array` passes between Python and C++ with zero copies and full lazy-graph preservation.
-- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`, `NEAT`, `HyperNEAT`, `ESHyperNEAT`, `Substrate`, `MultiAgentHyperNEAT`, `MultiAgentSubstrate`, `HyperNetwork`, `HyperRNN`, `DCTEncoder`, `DPPN`, `CPPN`) exposing `.ask()`, `.tell(...)`, and `.state`, `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes, and `mane.viz` for optimization & topology animations.
+- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`, `NEAT`, `HyperNEAT`, `ESHyperNEAT`, `Substrate`, `MultiAgentHyperNEAT`, `MultiAgentSubstrate`, `HyperNetwork`, `HyperRNN`, `DCTEncoder`, `DPPN`, `CPPN`) exposing `.ask()`, `.tell(...)`, and `.state`, fused Metal robot environments (`MazeRobot`, `PlanarWalker`, `OctopusArm`, `CartPole`), `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes, and `mane.viz` for optimization & topology animations.
 
 ## Quickstart
 
@@ -46,6 +49,7 @@ python examples/train_hyperneat.py
 python examples/train_es_hyperneat.py
 python examples/train_multiagent_hyperneat.py
 python examples/train_hypernetwork.py
+python examples/verify_papers.py
 python examples/profile_mane.py
 
 # Render optimization animations (requires: uv pip install -e '.[viz]')
@@ -57,6 +61,7 @@ python examples/animate_es_hyperneat.py
 python examples/animate_multiagent_hyperneat.py
 python examples/animate_cppn.py
 python examples/animate_hypernetworks.py
+python examples/animate_robots.py
 ```
 
 ## Minimal Example

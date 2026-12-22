@@ -6,6 +6,7 @@ Requires optional visualization dependencies: ``pip install mane[viz]``
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -2426,6 +2427,195 @@ def animate_hypernetworks_showcase(
         plt.close(fig)
 
 
+def animate_robots_showcase(
+    maze_spec,
+    maze_traj,
+    walker_traj,
+    arm_traj,
+    output_path: str | Path,
+    *,
+    maze_label: str = "CMA-ES / ES-HyperNEAT",
+    walker_label: str = "OpenAI-ES",
+    arm_label: str = "OpenAI-ES / DCT",
+    title: str = "MANE — Metal-Accelerated Neuroevolution Robot Environments",
+    num_frames: int = 70,
+    fps: int = 16,
+    dpi: int = 110,
+    hold_end_frames: int = 12,
+) -> Path:
+    """Render a 1x3 side-by-side live rollout animation of MazeRobot, PlanarWalker & OctopusArm."""
+    plt, animation, _, np = _require_viz_deps()
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#f8fafc"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#fbbf24"
+    violet = "#a78bfa"
+
+    walls = np.asarray(maze_spec.walls, dtype=np.float32)
+    m_poses = np.asarray(maze_traj.poses, dtype=np.float32)
+    m_rays = np.asarray(maze_traj.rangefinders, dtype=np.float32)
+    m_T = len(m_poses)
+
+    w_torso = np.asarray(walker_traj.torso, dtype=np.float32)
+    w_kp = np.asarray(walker_traj.keypoints, dtype=np.float32)  # (T, 6, 2)
+    w_con = np.asarray(walker_traj.contacts, dtype=np.float32)  # (T, 2)
+    w_T = len(w_torso)
+
+    a_links = np.asarray(arm_traj.links, dtype=np.float32)      # (T, N+1, 2)
+    a_tgt = np.asarray(arm_traj.target, dtype=np.float32)       # (2,)
+    a_T = len(a_links)
+
+    ray_angles = np.array(
+        [-math.pi / 2, -math.pi / 4, -math.pi / 12, math.pi / 12, math.pi / 4, math.pi / 2],
+        dtype=np.float32,
+    )
+
+    n_frames = max(2, int(num_frames))
+    frame_indices = list(range(n_frames)) + [n_frames - 1] * max(0, int(hold_end_frames))
+
+    fig, (ax_m, ax_w, ax_a) = plt.subplots(1, 3, figsize=(15.0, 5.2), facecolor=bg)
+    fig.subplots_adjust(left=0.04, right=0.97, top=0.82, bottom=0.11, wspace=0.18)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.95)
+
+    def _draw_frame(idx: int):
+        frac = idx / float(max(1, n_frames - 1))
+        im = min(m_T - 1, int(round(frac * (m_T - 1))))
+        iw = min(w_T - 1, int(round(frac * (w_T - 1))))
+        ia = min(a_T - 1, int(round(frac * (a_T - 1))))
+
+        # --- Panel 1: MazeRobot ---
+        ax_m.clear()
+        ax_m.set_facecolor(panel_bg)
+        for seg in walls:
+            ax_m.plot([seg[0], seg[2]], [seg[1], seg[3]], color="#94a3b8", lw=2.4, solid_capstyle="round")
+
+        # Breadcrumb path
+        if im > 0:
+            ax_m.plot(m_poses[: im + 1, 0], m_poses[: im + 1, 1], color=cyan, lw=1.8, alpha=0.75)
+
+        rx, ry, rth = float(m_poses[im, 0]), float(m_poses[im, 1]), float(m_poses[im, 2])
+        # Laser rangefinder rays
+        for r in range(6):
+            dist = float(m_rays[im, r]) * float(maze_spec.sensor_range)
+            ang = rth + float(ray_angles[r])
+            ax_m.plot([rx, rx + dist * math.cos(ang)], [ry, ry + dist * math.sin(ang)],
+                      color=gold, lw=0.9, alpha=0.55)
+
+        # Goal beacon & robot body
+        gx, gy = float(maze_spec.goal_x), float(maze_spec.goal_y)
+        goal_circ = plt.Circle((gx, gy), float(maze_spec.goal_radius), facecolor=emerald, edgecolor=emerald, alpha=0.22, lw=1.5)
+        ax_m.add_patch(goal_circ)
+        ax_m.scatter([gx], [gy], s=55, color=emerald, marker="*", zorder=6)
+
+        reached_now = (math.hypot(gx - rx, gy - ry) <= float(maze_spec.goal_radius) + 1e-3)
+        rob_circ = plt.Circle((rx, ry), float(maze_spec.robot_radius), facecolor=emerald if reached_now else cyan, edgecolor=fg, lw=1.2, zorder=7)
+        ax_m.add_patch(rob_circ)
+        ax_m.plot([rx, rx + 0.042 * math.cos(rth)], [ry, ry + 0.042 * math.sin(rth)], color=fg, lw=1.8, zorder=8)
+
+        ax_m.set_xlim(-0.04, 1.04)
+        ax_m.set_ylim(-0.04, 1.04)
+        ax_m.set_aspect("equal")
+        ax_m.set_xticks([])
+        ax_m.set_yticks([])
+        st_txt = "GOAL REACHED!" if reached_now else f"Step {im:3d}/{m_T - 1}"
+        ax_m.set_title(f"1. MazeRobot ({maze_label})\n{st_txt}", color=emerald if reached_now else fg, fontsize=9.6, fontweight="bold", pad=7)
+        for sp in ax_m.spines.values():
+            sp.set_color(emerald if reached_now else "#334155")
+            sp.set_linewidth(1.8 if reached_now else 1.0)
+
+        # --- Panel 2: PlanarWalker (scrolling camera!) ---
+        ax_w.clear()
+        ax_w.set_facecolor(panel_bg)
+        tx, ty, tth = float(w_torso[iw, 0]), float(w_torso[iw, 1]), float(w_torso[iw, 2])
+        cam_lo, cam_hi = tx - 1.65, tx + 1.85
+
+        # Ground & distance mileposts
+        ax_w.axhline(0.0, color="#64748b", lw=2.0)
+        ax_w.fill_between([cam_lo, cam_hi], -0.4, 0.0, color="#0f172a")
+        m_start = int(math.floor(cam_lo))
+        m_end = int(math.ceil(cam_hi)) + 1
+        for xm in range(m_start, m_end):
+            if cam_lo + 0.12 <= xm <= cam_hi - 0.12:
+                ax_w.plot([xm, xm], [-0.08, 0.0], color="#475569", lw=1.2)
+                ax_w.text(xm, -0.20, f"{xm}m", ha="center", va="top", color=muted, fontsize=7.5)
+
+        # Torso trail
+        trail_lo = max(0, iw - 25)
+        ax_w.plot(w_torso[trail_lo : iw + 1, 0], w_torso[trail_lo : iw + 1, 1], color=cyan, lw=1.3, alpha=0.45)
+
+        kp = w_kp[iw]  # [hip0, knee0, foot0, hip1, knee1, foot1]
+        # Rear leg (violet) & Front leg (cyan)
+        ax_w.plot([kp[0, 0], kp[1, 0], kp[2, 0]], [kp[0, 1], kp[1, 1], kp[2, 1]], color=violet, lw=4.0, solid_capstyle="round", zorder=5)
+        ax_w.plot([kp[3, 0], kp[4, 0], kp[5, 0]], [kp[3, 1], kp[4, 1], kp[5, 1]], color=cyan, lw=4.0, solid_capstyle="round", zorder=6)
+        # Torso bar
+        ax_w.plot([kp[0, 0], kp[3, 0]], [kp[0, 1], kp[3, 1]], color=fg, lw=6.5, solid_capstyle="round", zorder=7)
+        # Head dot at front hip
+        ax_w.scatter([kp[3, 0] + 0.12 * math.cos(tth)], [kp[3, 1] + 0.12 * math.sin(tth)], s=65, color=gold, edgecolors=bg, zorder=8)
+        # Joints & foot contact sparks
+        ax_w.scatter([kp[0, 0], kp[1, 0], kp[3, 0], kp[4, 0]], [kp[0, 1], kp[1, 1], kp[3, 1], kp[4, 1]], s=28, color=fg, zorder=8)
+        for l_idx, f_i in ((0, 2), (1, 5)):
+            in_con = float(w_con[iw, l_idx]) > 0.5
+            ax_w.scatter([kp[f_i, 0]], [kp[f_i, 1]], s=65 if in_con else 30, color=emerald if in_con else coral, zorder=9)
+
+        ax_w.set_xlim(cam_lo, cam_hi)
+        ax_w.set_ylim(-0.32, 1.85)
+        ax_w.set_aspect("equal")
+        ax_w.set_xticks([])
+        ax_w.set_yticks([])
+        ax_w.set_title(f"2. PlanarWalker ({walker_label})\nDistance: {tx:5.2f} m  |  Step {iw:3d}/{w_T - 1}", color=emerald if tx > 5.0 else fg, fontsize=9.6, fontweight="bold", pad=7)
+        for sp in ax_w.spines.values():
+            sp.set_color(emerald if tx > 5.0 else "#334155")
+            sp.set_linewidth(1.8 if tx > 5.0 else 1.0)
+
+        # --- Panel 3: OctopusArm ---
+        ax_a.clear()
+        ax_a.set_facecolor(panel_bg)
+        # Reachable workspace ring
+        ring = plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#1e293b", lw=1.2, ls="--")
+        ax_a.add_patch(ring)
+
+        # Tip trail
+        if ia > 0:
+            ax_a.plot(a_links[: ia + 1, -1, 0], a_links[: ia + 1, -1, 1], color=gold, lw=1.3, alpha=0.5)
+
+        pts = a_links[ia]  # (N+1, 2)
+        n_seg = len(pts) - 1
+        # Tapered tentacle segments from thick base to nimble tip
+        for s_i in range(n_seg):
+            lw = 6.2 * (1.0 - 0.65 * s_i / max(1, n_seg - 1))
+            ax_a.plot([pts[s_i, 0], pts[s_i + 1, 0]], [pts[s_i, 1], pts[s_i + 1, 1]],
+                      color=violet if s_i % 2 == 0 else cyan, lw=lw, solid_capstyle="round", zorder=5)
+        ax_a.scatter(pts[:, 0], pts[:, 1], s=18, color=fg, zorder=6)
+        ax_a.scatter([0.0], [0.0], s=85, color=muted, edgecolors=fg, zorder=7)
+
+        tip_d = float(math.hypot(a_tgt[0] - pts[-1, 0], a_tgt[1] - pts[-1, 1]))
+        locked = tip_d < 0.08
+        tgt_ring = plt.Circle((float(a_tgt[0]), float(a_tgt[1])), 0.07, facecolor=emerald if locked else coral, edgecolor=emerald if locked else coral, alpha=0.25, lw=1.6)
+        ax_a.add_patch(tgt_ring)
+        ax_a.scatter([a_tgt[0]], [a_tgt[1]], s=65, color=emerald if locked else coral, marker="X", zorder=8)
+
+        ax_a.set_xlim(-1.12, 1.12)
+        ax_a.set_ylim(-1.12, 1.12)
+        ax_a.set_aspect("equal")
+        ax_a.set_xticks([])
+        ax_a.set_yticks([])
+        ax_a.set_title(f"3. OctopusArm {n_seg}-DOF ({arm_label})\nTip Dist: {tip_d:.3f}  |  Step {ia:3d}/{a_T - 1}", color=emerald if locked else fg, fontsize=9.6, fontweight="bold", pad=7)
+        for sp in ax_a.spines.values():
+            sp.set_color(emerald if locked else "#334155")
+            sp.set_linewidth(1.8 if locked else 1.0)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -2439,6 +2629,7 @@ __all__ = [
     "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
+    "animate_robots_showcase",
     "record_2d_optimization",
     "record_cartpole_episode",
 ]

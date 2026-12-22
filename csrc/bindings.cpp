@@ -11,6 +11,7 @@
 #include "mane/hyperneat.hpp"
 #include "mane/hypernetwork.hpp"
 #include "mane/neat.hpp"
+#include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
 namespace nb = nanobind;
@@ -767,4 +768,144 @@ NB_MODULE(_core, m) {
 
   m.def("dct_num_params", &mane::dct_num_params, nb::arg("config"));
   m.def("dct_decode_weights", &mane::dct_decode_weights, nb::arg("coeffs"), nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // Robot Environments (MazeRobot, PlanarWalker, OctopusArm — Metal + CPU)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::MazeSpec>(m, "MazeSpec")
+      .def(
+          nb::init<mx::array, float, float, float, float, float, float, float, float>(),
+          nb::arg("walls"),
+          nb::arg("start_x") = 0.12f,
+          nb::arg("start_y") = 0.12f,
+          nb::arg("start_heading") = 0.0f,
+          nb::arg("goal_x") = 0.88f,
+          nb::arg("goal_y") = 0.88f,
+          nb::arg("goal_radius") = 0.065f,
+          nb::arg("robot_radius") = 0.025f,
+          nb::arg("sensor_range") = 0.55f)
+      .def_rw("walls", &mane::MazeSpec::walls)
+      .def_rw("start_x", &mane::MazeSpec::start_x)
+      .def_rw("start_y", &mane::MazeSpec::start_y)
+      .def_rw("start_heading", &mane::MazeSpec::start_heading)
+      .def_rw("goal_x", &mane::MazeSpec::goal_x)
+      .def_rw("goal_y", &mane::MazeSpec::goal_y)
+      .def_rw("goal_radius", &mane::MazeSpec::goal_radius)
+      .def_rw("robot_radius", &mane::MazeSpec::robot_radius)
+      .def_rw("sensor_range", &mane::MazeSpec::sensor_range);
+
+  nb::class_<mane::MazeTrajectory>(m, "MazeTrajectory")
+      .def_ro("poses", &mane::MazeTrajectory::poses)
+      .def_ro("rangefinders", &mane::MazeTrajectory::rangefinders)
+      .def_ro("reached_goal", &mane::MazeTrajectory::reached_goal)
+      .def_ro("goal_step", &mane::MazeTrajectory::goal_step)
+      .def_ro("final_dist", &mane::MazeTrajectory::final_dist)
+      .def_ro("fitness", &mane::MazeTrajectory::fitness);
+
+  m.def("maze_preset", &mane::maze_preset, nb::arg("name"));
+  m.def(
+      "maze_robot_rollout_mlp",
+      &mane::maze_robot_rollout_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("maze"),
+      nb::arg("max_steps") = 400);
+  m.def(
+      "maze_robot_rollout_neat",
+      &mane::maze_robot_rollout_neat,
+      nb::arg("batch"),
+      nb::arg("maze"),
+      nb::arg("max_steps") = 400);
+  m.def(
+      "maze_robot_record_mlp",
+      &mane::maze_robot_record_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("maze"),
+      nb::arg("max_steps") = 400);
+  m.def(
+      "maze_robot_record_neat",
+      &mane::maze_robot_record_neat,
+      nb::arg("batch"),
+      nb::arg("maze"),
+      nb::arg("max_steps") = 400);
+
+  nb::class_<mane::PlanarWalkerTrajectory>(m, "PlanarWalkerTrajectory")
+      .def_ro("torso", &mane::PlanarWalkerTrajectory::torso)
+      .def_ro("joints", &mane::PlanarWalkerTrajectory::joints)
+      .def_ro("keypoints", &mane::PlanarWalkerTrajectory::keypoints)
+      .def_ro("contacts", &mane::PlanarWalkerTrajectory::contacts)
+      .def_ro("distance", &mane::PlanarWalkerTrajectory::distance)
+      .def_ro("total_return", &mane::PlanarWalkerTrajectory::total_return)
+      .def_ro("steps", &mane::PlanarWalkerTrajectory::steps)
+      .def_ro("fell", &mane::PlanarWalkerTrajectory::fell);
+
+  m.def(
+      "planar_walker_rollout_mlp",
+      &mane::planar_walker_rollout_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 2,
+      nb::arg("max_steps") = 400);
+  m.def(
+      "planar_walker_rollout_neat",
+      &mane::planar_walker_rollout_neat,
+      nb::arg("batch"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 2,
+      nb::arg("max_steps") = 400);
+  m.def(
+      "planar_walker_record_mlp",
+      &mane::planar_walker_record_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("max_steps") = 400);
+  m.def(
+      "planar_walker_record_neat",
+      &mane::planar_walker_record_neat,
+      nb::arg("batch"),
+      nb::arg("rng_key"),
+      nb::arg("max_steps") = 400);
+
+  nb::class_<mane::OctopusArmTrajectory>(m, "OctopusArmTrajectory")
+      .def_ro("links", &mane::OctopusArmTrajectory::links)
+      .def_ro("target", &mane::OctopusArmTrajectory::target)
+      .def_ro("min_dist", &mane::OctopusArmTrajectory::min_dist)
+      .def_ro("final_dist", &mane::OctopusArmTrajectory::final_dist)
+      .def_ro("total_return", &mane::OctopusArmTrajectory::total_return);
+
+  m.def(
+      "octopus_arm_rollout_mlp",
+      &mane::octopus_arm_rollout_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("num_segments") = 8,
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 200);
+  m.def(
+      "octopus_arm_rollout_neat",
+      &mane::octopus_arm_rollout_neat,
+      nb::arg("batch"),
+      nb::arg("rng_key"),
+      nb::arg("num_segments") = 8,
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 200);
+  m.def(
+      "octopus_arm_record_mlp",
+      &mane::octopus_arm_record_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("num_segments") = 8,
+      nb::arg("max_steps") = 200);
+  m.def(
+      "octopus_arm_record_neat",
+      &mane::octopus_arm_record_neat,
+      nb::arg("batch"),
+      nb::arg("rng_key"),
+      nb::arg("num_segments") = 8,
+      nb::arg("max_steps") = 200);
 }

@@ -9,6 +9,7 @@ from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, 
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.neat import NEAT
 from mane.policy import Policy
+from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
 
 __version__ = "0.1.0"
@@ -24,10 +25,13 @@ __all__ = [
     "HyperNEAT",
     "HyperNetwork",
     "HyperRNN",
+    "MazeRobot",
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",
     "NEAT",
+    "OctopusArm",
     "OpenAIES",
+    "PlanarWalker",
     "Policy",
     "SimpleGA",
     "SNES",
