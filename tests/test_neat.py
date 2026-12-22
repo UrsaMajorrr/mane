@@ -156,3 +156,34 @@ def test_neat_determinism_and_viz(tmp_path):
     )
     assert dec_out.exists()
     assert dec_out.stat().st_size > 1024
+
+
+def test_neat_nan_fitness_preserves_species_selection_and_equal_fit_crossover():
+    """A single NaN fitness must not wipe out explicit fitness sharing, and equal-fit crossover stays DAG."""
+    x = mx.array([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0], [1.0, 1.0]], dtype=mx.float32)
+    neat = mane.NEAT(
+        num_inputs=2,
+        num_outputs=1,
+        popsize=24,
+        add_node_rate=0.25,
+        add_conn_rate=0.25,
+        compat_threshold=1.5,
+        species_elitism=2,
+        seed=9,
+    )
+    # Run equal-fitness generations so equal-fitness crossover branch executes across diverse topologies
+    for _ in range(5):
+        batch = neat.ask()
+        out = neat.forward(batch, x)
+        mx.eval(out)
+        assert not bool(mx.any(mx.isnan(out)).item())
+        neat.tell(mx.ones((24,), dtype=mx.float32))
+
+    # Inject a single NaN alongside valid distinct fitnesses; best_fitness must track finite max
+    fit = mx.array([float("nan")] + [float(i) for i in range(1, 24)], dtype=mx.float32)
+    neat.tell(fit)
+    assert neat.best_fitness == pytest.approx(23.0, abs=1e-5)
+    # Compiled batch after NaN generation must remain finite and valid
+    out2 = neat.forward(neat.ask(), x)
+    mx.eval(out2)
+    assert not bool(mx.any(mx.isnan(out2)).item())

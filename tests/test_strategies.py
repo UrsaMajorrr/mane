@@ -145,3 +145,66 @@ def test_cmaes_default_popsize_and_determinism():
     mx.eval(c1.mean, c2.mean, c1.covariance, c2.covariance)
     assert float(mx.max(mx.abs(c1.mean - c2.mean)).item()) == pytest.approx(0.0, abs=1e-6)
     assert float(mx.max(mx.abs(c1.covariance - c2.covariance)).item()) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_tie_aware_fitness_shaping_and_flat_plateau_zero_drift():
+    """Tied fitnesses must receive average ranks/utilities so antithetic ES has zero bias on plateaus."""
+    tied_all = mx.full((16,), 500.0, dtype=mx.float32)
+    partial_ties = mx.array([1.0, 5.0, 5.0, 5.0, 10.0, 10.0], dtype=mx.float32)
+
+    # Check both active device (GPU) and CPU fallback parity
+    r_gpu = F.centered_rank_shaping(tied_all)
+    u_gpu = F.snes_utility_shaping(tied_all)
+    rp_gpu = F.centered_rank_shaping(partial_ties)
+    up_gpu = F.snes_utility_shaping(partial_ties)
+    mx.eval(r_gpu, u_gpu, rp_gpu, up_gpu)
+
+    assert float(mx.max(mx.abs(r_gpu)).item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(mx.max(mx.abs(u_gpu)).item()) == pytest.approx(0.0, abs=1e-6)
+    # Indices 1, 2, 3 all tied at 5.0 -> identical rank and utility; indices 4, 5 tied at 10.0 -> identical
+    assert float(rp_gpu[1].item()) == pytest.approx(float(rp_gpu[2].item()), abs=1e-6)
+    assert float(rp_gpu[2].item()) == pytest.approx(float(rp_gpu[3].item()), abs=1e-6)
+    assert float(rp_gpu[4].item()) == pytest.approx(float(rp_gpu[5].item()), abs=1e-6)
+    assert float(up_gpu[1].item()) == pytest.approx(float(up_gpu[3].item()), abs=1e-6)
+    assert float(up_gpu[4].item()) == pytest.approx(float(up_gpu[5].item()), abs=1e-6)
+
+    orig_dev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        rp_cpu = F.centered_rank_shaping(partial_ties)
+        up_cpu = F.snes_utility_shaping(partial_ties)
+        mx.eval(rp_cpu, up_cpu)
+    finally:
+        mx.set_default_device(orig_dev)
+
+    assert float(mx.max(mx.abs(rp_gpu - rp_cpu)).item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(mx.max(mx.abs(up_gpu - up_cpu)).item()) == pytest.approx(0.0, abs=1e-6)
+
+    # Flat fitness plateau must produce exact zero parameter & sigma drift in OpenAIES and SNES
+    dim, pop = 16, 32
+    init_m = mx.zeros((dim,), dtype=mx.float32)
+    flat_f = mx.full((pop,), 500.0, dtype=mx.float32)
+
+    es = mane.OpenAIES(dim, popsize=pop, sigma=0.1, lr=0.05, seed=0, init_mean=init_m)
+    es.tell(es.ask(), flat_f)
+    mx.eval(es.mean)
+    assert float(mx.max(mx.abs(es.mean)).item()) == pytest.approx(0.0, abs=1e-6)
+
+    snes = mane.SNES(dim, popsize=pop, sigma=0.5, seed=0, init_mean=init_m)
+    snes.tell(snes.ask(), flat_f)
+    mx.eval(snes.mean, snes.sigma)
+    assert float(mx.max(mx.abs(snes.mean)).item()) == pytest.approx(0.0, abs=1e-6)
+    assert float(mx.max(mx.abs(snes.sigma - 0.5)).item()) == pytest.approx(0.0, abs=1e-6)
+
+
+def test_snes_default_reaches_high_precision_on_ellipsoid():
+    """Default SNES sigma_min (1e-7) should converge cleanly to <1e-6 on ill-conditioned 10D Ellipsoid."""
+    dim = 10
+    weights = mx.power(10.0, mx.linspace(0.0, 6.0, dim))
+    snes = mane.SNES(dim, popsize=10, sigma=1.0, seed=0, init_mean=mx.full((dim,), 3.0))
+    for _ in range(450):
+        pop = snes.ask()
+        fit = -mx.sum(weights * mx.square(pop), axis=-1)
+        snes.tell(pop, fit)
+    mx.eval(snes.best_fitness)
+    assert float(snes.best_fitness.item()) > -1e-6

@@ -114,8 +114,8 @@ struct SNESConfig {
   int num_dims = 0;
   int popsize = 64;
   float sigma_init = 0.5f;
-  float sigma_min = 1e-4f;
-  float sigma_max = 10.0f;
+  float sigma_min = 1e-7f;
+  float sigma_max = 1e6f;
   float lr_mean = 1.0f;
   float lr_sigma = -1.0f;  // <= 0 auto-computes theoretical (3 + ln(d)) / (5 * sqrt(d))
 };

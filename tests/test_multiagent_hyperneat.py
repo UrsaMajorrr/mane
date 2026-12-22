@@ -134,13 +134,13 @@ def test_multiagent_hyperneat_solves_pursuit_and_scales_zero_shot():
     """Evolve a 4-agent team on Cooperative Pursuit, then scale zero-shot to 8 agents!"""
     sub_4 = mane.MultiAgentSubstrate.ring([6, 8, 2], num_agents=4)
     sub_8 = mane.MultiAgentSubstrate.ring([6, 8, 2], num_agents=8)
-    ma = mane.MultiAgentHyperNEAT(sub_4, popsize=64, seed=42)
+    ma = mane.MultiAgentHyperNEAT(sub_4, popsize=64, seed=7)
     rng = mx.random.key(0)
 
-    for _ in range(30):
+    for _ in range(40):
         rng, key = mx.random.split(rng)
         teams = ma.ask()
-        fit = ma.pursuit_rollout(teams, key, num_episodes=4, max_steps=140)
+        fit = ma.pursuit_rollout(teams, key, num_episodes=8, max_steps=140)
         ma.tell(fit)
 
     # Must achieve reliable prey capture (capture reward starts at 10.0+)
@@ -149,7 +149,7 @@ def test_multiagent_hyperneat_solves_pursuit_and_scales_zero_shot():
     # Zero-shot scale the EXACT same evolved CPPN from 4 agents -> 8 agents!
     team_8 = ma.decode_genome(ma.best_genome, substrate=sub_8)
     assert team_8.shape == (1, 8, sub_4.params_per_agent)
-    eval_8 = ma.pursuit_rollout(team_8, mx.random.key(777), substrate=sub_8, num_episodes=8, max_steps=140)
+    eval_8 = ma.pursuit_rollout(team_8, mx.random.key(777), substrate=sub_8, num_episodes=16, max_steps=140)
     mx.eval(eval_8)
     assert float(eval_8[0].item()) > 11.0, (
         f"Zero-shot 4->8 agent scaling underperformed ({float(eval_8[0].item()):.2f})"

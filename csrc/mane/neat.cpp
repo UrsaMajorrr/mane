@@ -143,10 +143,11 @@ NeatActivation sample_hidden_activation(const NeatConfig& cfg, FastRng& rng) {
 }
 
 void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rng) {
-  // Sparse fine-tuning mode (50% of offspring when genome has >= 10 connections):
-  // tweaks 1-4 randomly chosen weights/biases at log-spaced scales (ultra-fine / fine / normal)
-  // so multi-feature CPPNs/networks can dial weights in tightly without scrambling solved features,
-  // while minimal networks (e.g. XOR) keep full multi-weight exploration.
+  // Sparse multi-scale fine-tuning mode for multi-basis CPPNs / HyperNEAT (>= 10 connections):
+  // tweaks 1-4 randomly chosen weights/biases at log-spaced scales so multi-feature CPPNs can
+  // dial weights in tightly without scrambling solved features, while classic NEAT
+  // (allowed_hidden_activations empty) uses canonical Stanley & Miikkulainen (2002) mutation.
+  bool is_cppn_mode = !cfg.allowed_hidden_activations.empty();
   auto sample_multiscale = [&](float base_power) -> float {
     float u = rng.uniform();
     if (u < 0.35f) return base_power * 0.05f;
@@ -154,7 +155,7 @@ void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rn
     return base_power;
   };
 
-  if (g.connections.size() >= 10 && rng.uniform() < 0.55f) {
+  if (is_cppn_mode && g.connections.size() >= 10 && rng.uniform() < 0.55f) {
     int num_tweaks = (rng.uniform() < 0.6f) ? (1 + rng.randint(2)) : (2 + rng.randint(3));
     for (int k = 0; k < num_tweaks; ++k) {
       if (rng.uniform() < 0.75f && !g.connections.empty()) {
@@ -190,7 +191,7 @@ void mutate_weights_and_biases(NeatGenome& g, const NeatConfig& cfg, FastRng& rn
     return;
   }
 
-  bool multi_scale = (g.connections.size() >= 10);
+  bool multi_scale = (is_cppn_mode && g.connections.size() >= 10);
   for (auto& c : g.connections) {
     if (rng.uniform() < cfg.weight_mutate_rate) {
       if (rng.uniform() < cfg.weight_perturb_rate) {
@@ -372,12 +373,54 @@ NeatGenome crossover(
       child.connections.push_back(c1);
       ++i;
     } else {
-      // Disjoint/excess gene in less-fit parent: skip (unless equal fitness & safe DAG)
+      // Disjoint/excess gene in less-fit parent: skip unless equal fitness (Stanley 2002 §3.2)
+      if (equal_fit && rng.uniform() < 0.5f &&
+          static_cast<int>(child.connections.size()) < cfg.max_conns &&
+          !has_connection(child, c2.in_node, c2.out_node) &&
+          !is_reachable(child, c2.out_node, c2.in_node)) {
+        // Ensure endpoint hidden nodes from p2 exist in child within max_nodes limit
+        auto ensure_node = [&](int32_t nid) -> bool {
+          if (has_node(child, nid)) return true;
+          if (static_cast<int>(child.nodes.size()) >= cfg.max_nodes) return false;
+          for (const auto& n2 : p2->nodes) {
+            if (n2.id == nid) {
+              child.nodes.push_back(n2);
+              return true;
+            }
+          }
+          return false;
+        };
+        if (ensure_node(c2.in_node) && ensure_node(c2.out_node)) {
+          child.connections.push_back(c2);
+        }
+      }
       ++j;
     }
   }
   while (i < p1->connections.size()) {
     child.connections.push_back(p1->connections[i++]);
+  }
+  while (equal_fit && j < p2->connections.size()) {
+    const auto& c2 = p2->connections[j++];
+    if (rng.uniform() < 0.5f &&
+        static_cast<int>(child.connections.size()) < cfg.max_conns &&
+        !has_connection(child, c2.in_node, c2.out_node) &&
+        !is_reachable(child, c2.out_node, c2.in_node)) {
+      auto ensure_node = [&](int32_t nid) -> bool {
+        if (has_node(child, nid)) return true;
+        if (static_cast<int>(child.nodes.size()) >= cfg.max_nodes) return false;
+        for (const auto& n2 : p2->nodes) {
+          if (n2.id == nid) {
+            child.nodes.push_back(n2);
+            return true;
+          }
+        }
+        return false;
+      };
+      if (ensure_node(c2.in_node) && ensure_node(c2.out_node)) {
+        child.connections.push_back(c2);
+      }
+    }
   }
   return child;
 }
@@ -762,14 +805,23 @@ void neat_tell_inplace(
   mx::eval(f_arr);
   const float* raw_f = f_arr.data<float>();
 
-  // Sanitize NaN/Inf fitnesses so std::sort strict-weak-ordering and fitness sharing never see UB
-  std::vector<float> fit_vals(static_cast<size_t>(P), -1e30f);
+  // Sanitize NaN/Inf fitnesses without corrupting the fitness-sharing shift
+  std::vector<float> fit_vals(static_cast<size_t>(P), 0.0f);
+  float min_finite = std::numeric_limits<float>::infinity();
+  bool any_finite = false;
+  for (int i = 0; i < P; ++i) {
+    if (std::isfinite(raw_f[i])) {
+      if (raw_f[i] < min_finite) min_finite = raw_f[i];
+      any_finite = true;
+    }
+  }
+  float fallback_fit = any_finite ? min_finite : 0.0f;
+  float min_fit = fallback_fit;
   const float* f_ptr = fit_vals.data();
 
   // 1. Track fitnesses and global best genome
-  float min_fit = std::numeric_limits<float>::infinity();
   for (int i = 0; i < P; ++i) {
-    float fi = std::isfinite(raw_f[i]) ? raw_f[i] : -1e30f;
+    float fi = std::isfinite(raw_f[i]) ? raw_f[i] : fallback_fit;
     fit_vals[static_cast<size_t>(i)] = fi;
     if (fi < min_fit) min_fit = fi;
     if (fi > next.best_fitness) {
@@ -892,7 +944,19 @@ void neat_tell_inplace(
     if (count <= 0) continue;
     const auto& sp = next.species[s];
 
-    int elites = std::min(count, std::min(config.species_elitism, static_cast<int>(sp.member_indices.size())));
+    // Never let species_elitism freeze a small species with 0 mutated offspring!
+    // Keep at least 1 elite for the global-best species, and reserve >= 1 mutated slot whenever count >= 2
+    // (or whenever count == 1 for non-champion fledgling species so new topologies can explore).
+    bool is_best_sp = (static_cast<int>(s) == global_best_species_idx);
+    int max_elites = 0;
+    if (config.species_elitism > 0) {
+      if (count == 1) {
+        max_elites = is_best_sp ? 1 : 0;
+      } else {
+        max_elites = std::min(config.species_elitism, count - 1);
+      }
+    }
+    int elites = std::min(max_elites, static_cast<int>(sp.member_indices.size()));
     for (int e = 0; e < elites; ++e) {
       int idx = sp.member_indices[static_cast<size_t>(e)];
       NeatGenome elite = pop[static_cast<size_t>(idx)];
@@ -906,11 +970,12 @@ void neat_tell_inplace(
         static_cast<int>(std::ceil(config.survival_threshold * static_cast<float>(sp.member_indices.size()))));
     pool_size = std::min(pool_size, static_cast<int>(sp.member_indices.size()));
 
+    // Binary tournament within the top survival_threshold pool (favors fitter parents while keeping diversity)
     auto pick_parent = [&]() -> int {
       int a = rng.randint(pool_size);
       if (pool_size > 1) {
         int b = rng.randint(pool_size);
-        if (b < a) a = b;  // member_indices is sorted descending by fitness => smaller index is fitter
+        if (b < a) a = b;
       }
       return sp.member_indices[static_cast<size_t>(a)];
     };

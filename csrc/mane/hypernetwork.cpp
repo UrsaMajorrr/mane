@@ -239,11 +239,12 @@ std::tuple<mx::array, mx::array, mx::array> hyper_rnn_step(
   auto one = mx::array(1.0f, mx::float32);
   auto d_h = one + mx::tanh(mx::matmul(z_h, W_dh));  // (P, B, H) in (0, 2)
   auto d_x = one + mx::tanh(mx::matmul(z_x, W_dx));  // (P, B, H) in (0, 2)
-  auto d_b = one + mx::tanh(mx::matmul(z_b, W_db));  // (P, B, H) in (0, 2)
+  // Additive dynamic bias shift per Ha, Dai & Le (2016) Eq. (8): b(z_b) = b_0 + delta_b(z_b)
+  auto delta_b = mx::tanh(mx::matmul(z_b, W_db));    // (P, B, H) in (-1, 1)
 
-  // 3. Dynamically modulated main RNN step: h_t = tanh(d_h * (h_{t-1} W_h) + d_x * (x_t W_x) + d_b * b)
+  // 3. Dynamically modulated main RNN step: h_t = tanh(d_h * (h_{t-1} W_h) + d_x * (x_t W_x) + b + delta_b)
   auto next_hm = mx::tanh(
-      d_h * mx::matmul(hm, W_h) + d_x * mx::matmul(xf, W_x) + d_b * b_main);
+      d_h * mx::matmul(hm, W_h) + d_x * mx::matmul(xf, W_x) + b_main + delta_b);
 
   // 4. Readout
   auto y = mx::matmul(next_hm, W_out) + b_out;

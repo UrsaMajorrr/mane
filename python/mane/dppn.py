@@ -143,6 +143,10 @@ class DPPN(nn.Module):
         w = raw[:, 0]
         is_bias = raw_sub.is_bias != 0
         w_scaled = w * float(raw_sub.weight_scale)
+        if bool(raw_sub.use_leo):
+            if self.out_dim < 2:
+                raise ValueError("DPPN.generate_weights requires out_dim >= 2 when substrate.use_leo=True")
+            w_scaled = w_scaled * mx.sigmoid(4.9 * raw[:, 1])
         b_scaled = (w * float(raw_sub.bias_scale)) if bool(raw_sub.query_bias) else mx.zeros_like(w)
         params = mx.where(is_bias, b_scaled, w_scaled)
         return mx.expand_dims(params, axis=0)

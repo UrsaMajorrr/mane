@@ -82,12 +82,32 @@ mx::array centered_rank_shaping(const mx::array& fitness) {
   if (n <= 1) {
     return mx::zeros({n}, mx::float32);
   }
+  auto order = mx::argsort(f);
+  auto f_sorted = mx::take(f, order);
   if (kernels::is_gpu_active()) {
-    return kernels::fused_centered_rank_from_order(mx::argsort(f));
+    return kernels::fused_centered_rank_from_order(order, f_sorted);
   }
-  auto ranks = mx::astype(mx::argsort(mx::argsort(f)), mx::float32);
-  return ranks / mx::array(static_cast<float>(n - 1), mx::float32) -
-         mx::array(0.5f, mx::float32);
+  // Exact tie-aware average centered rank on CPU matching GPU kernel
+  auto order_c = mx::contiguous(mx::astype(order, mx::int32));
+  auto fs_c = mx::contiguous(f_sorted);
+  mx::eval({order_c, fs_c});
+  const int32_t* ord_p = order_c.data<int32_t>();
+  const float* fs_p = fs_c.data<float>();
+  std::vector<float> out(static_cast<size_t>(n), 0.0f);
+  float inv_nm1 = 1.0f / static_cast<float>(n - 1);
+  int i = 0;
+  while (i < n) {
+    int j = i;
+    while (j + 1 < n && fs_p[j + 1] == fs_p[i]) {
+      ++j;
+    }
+    float val = 0.5f * static_cast<float>(i + j) * inv_nm1 - 0.5f;
+    for (int k = i; k <= j; ++k) {
+      out[static_cast<size_t>(ord_p[k])] = val;
+    }
+    i = j + 1;
+  }
+  return mx::array(out.data(), {n}, mx::float32);
 }
 
 namespace {
@@ -159,11 +179,37 @@ mx::array snes_utility_shaping(const mx::array& fitness) {
     return mx::zeros({n}, mx::float32);
   }
   const auto& util_table = cached_snes_utility_table(n);
+  auto order = mx::argsort(f);
+  auto f_sorted = mx::take(f, order);
   if (kernels::is_gpu_active()) {
-    return kernels::fused_utility_scatter_from_order(mx::argsort(f), util_table);
+    return kernels::fused_utility_scatter_from_order(order, f_sorted, util_table);
   }
-  auto ranks = mx::argsort(mx::argsort(f));
-  return mx::take(util_table, ranks);
+  // Exact tie-aware average utility on CPU matching GPU kernel
+  auto order_c = mx::contiguous(mx::astype(order, mx::int32));
+  auto fs_c = mx::contiguous(f_sorted);
+  auto ut_c = mx::contiguous(util_table);
+  mx::eval({order_c, fs_c, ut_c});
+  const int32_t* ord_p = order_c.data<int32_t>();
+  const float* fs_p = fs_c.data<float>();
+  const float* ut_p = ut_c.data<float>();
+  std::vector<float> out(static_cast<size_t>(n), 0.0f);
+  int i = 0;
+  while (i < n) {
+    int j = i;
+    while (j + 1 < n && fs_p[j + 1] == fs_p[i]) {
+      ++j;
+    }
+    float sum_u = 0.0f;
+    for (int k = i; k <= j; ++k) {
+      sum_u += ut_p[k];
+    }
+    float avg_u = sum_u / static_cast<float>(j - i + 1);
+    for (int k = i; k <= j; ++k) {
+      out[static_cast<size_t>(ord_p[k])] = avg_u;
+    }
+    i = j + 1;
+  }
+  return mx::array(out.data(), {n}, mx::float32);
 }
 
 mx::array zscore_shaping(const mx::array& fitness, float eps) {
@@ -624,11 +670,11 @@ CMAESState cma_es_tell(
       static_cast<float>(c_1),
       static_cast<float>(c_mu));
 
-  // Lazy eigendecomposition: only run Accelerate LAPACK eigh every eig_interval gens
+  // Lazy eigendecomposition: Hansen (2016) Appendix A recommends every floor(1 / (10 * N * (c_1 + c_mu))) gens
   int next_step = state.step + 1;
   int interval = config.eig_interval;
   if (interval <= 0) {
-    interval = std::max(1, static_cast<int>(std::floor(0.5 / ((c_1 + c_mu) * nd))));
+    interval = std::max(1, static_cast<int>(std::floor(0.1 / ((c_1 + c_mu) * nd))));
   }
 
   mx::array next_B = state.B;

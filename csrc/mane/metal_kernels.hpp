@@ -226,43 +226,80 @@ inline mx::array fused_antithetic_ask(
 }
 
 // ============================================================================
-// Single-sort O(P) rank / utility scatter kernels (eliminates 2nd GPU argsort):
-//   Given `order = argsort(fitness)` (ascending), scatters shaped values to
-//   original indices in a single coalesced pass.
+// Single-sort O(P) tie-aware rank / utility scatter kernels:
+//   Given `order = argsort(fitness)` and `f_sorted = take(fitness, order)`,
+//   assigns exact average rank / average utility across tied fitness values
+//   so antithetic [+z, -z] populations have zero bias on flat/saturated plateaus.
 // ============================================================================
-inline mx::array fused_centered_rank_from_order(const mx::array& order) {
+inline mx::array fused_centered_rank_from_order(
+    const mx::array& order,
+    const mx::array& f_sorted) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_centered_rank_scatter",
-      {"order"},
+      "mane_fused_centered_rank_scatter_ties",
+      {"order", "f_sorted"},
       {"out"},
       R"(
         uint k = thread_position_in_grid.x;
         uint n = order_shape[0];
         if (k >= n) return;
-        float val = (n > 1) ? (float(k) / float(n - 1) - 0.5f) : 0.0f;
+        float fk = f_sorted[k];
+        uint lo = k;
+        while (lo > 0 && f_sorted[lo - 1] == fk) {
+          --lo;
+        }
+        uint hi = k;
+        while (hi + 1 < n && f_sorted[hi + 1] == fk) {
+          ++hi;
+        }
+        float avg_rank = 0.5f * float(lo + hi);
+        float val = (n > 1) ? (avg_rank / float(n - 1) - 0.5f) : 0.0f;
         out[uint(order[k])] = val;
       )");
   int n = order.shape(0);
   int tg = pick_threadgroup_x(n);
   return kernel(
-      {order}, {{n}}, {mx::float32}, {n, 1, 1}, {tg, 1, 1}, {}, std::nullopt, false, mx::default_device())[0];
+      {order, f_sorted},
+      {{n}},
+      {mx::float32},
+      {n, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
 }
 
-inline mx::array fused_utility_scatter_from_order(const mx::array& order, const mx::array& util_table) {
+inline mx::array fused_utility_scatter_from_order(
+    const mx::array& order,
+    const mx::array& f_sorted,
+    const mx::array& util_table) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_utility_scatter",
-      {"order", "util_table"},
+      "mane_fused_utility_scatter_ties",
+      {"order", "f_sorted", "util_table"},
       {"out"},
       R"(
         uint k = thread_position_in_grid.x;
         uint n = order_shape[0];
         if (k >= n) return;
-        out[uint(order[k])] = util_table[k];
+        float fk = f_sorted[k];
+        uint lo = k;
+        while (lo > 0 && f_sorted[lo - 1] == fk) {
+          --lo;
+        }
+        uint hi = k;
+        while (hi + 1 < n && f_sorted[hi + 1] == fk) {
+          ++hi;
+        }
+        float sum_u = 0.0f;
+        for (uint j = lo; j <= hi; ++j) {
+          sum_u += util_table[j];
+        }
+        out[uint(order[k])] = sum_u / float(hi - lo + 1);
       )");
   int n = order.shape(0);
   int tg = pick_threadgroup_x(n);
   return kernel(
-      {order, util_table},
+      {order, f_sorted, util_table},
       {{n}},
       {mx::float32},
       {n, 1, 1},

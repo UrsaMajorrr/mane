@@ -85,13 +85,14 @@ def test_metal_kernels_match_cpu_fallback():
         for _ in range(15):
             env = mane.CartPole.step(env, actions)
 
-        # 2. OpenAI-ES fused Adam kernel
-        es = mane.OpenAIES(num_dims=16, popsize=32, sigma=0.2, lr=0.05, seed=3)
+        # 2. OpenAI-ES fused Adam kernel (non-zero init_mean so sphere gradient is non-degenerate)
+        init_m = mx.ones((16,), dtype=mx.float32)
+        es = mane.OpenAIES(num_dims=16, popsize=32, sigma=0.2, lr=0.05, seed=3, init_mean=init_m)
         pop = es.ask()
         es.tell(pop, mane.sphere(pop))
 
         # 3. SNES fused update kernel
-        snes = mane.SNES(num_dims=16, popsize=32, sigma=0.5, seed=3)
+        snes = mane.SNES(num_dims=16, popsize=32, sigma=0.5, seed=3, init_mean=init_m)
         spop = snes.ask()
         snes.tell(spop, mane.sphere(spop))
 

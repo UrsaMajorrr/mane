@@ -83,8 +83,8 @@ def compute_hyper_rnn_modulations(params_1d: mx.array, hrnn: mane.HyperRNN, seq:
         hh = mx.tanh(mx.concatenate([xt, hm], axis=1) @ W_xh_hat + hh @ W_hh_hat + b_hat)
         d_h = 1.0 + mx.tanh((hh @ W_zh + b_zh) @ W_dh)
         d_x = 1.0 + mx.tanh((hh @ W_zx + b_zx) @ W_dx)
-        d_b = 1.0 + mx.tanh((hh @ W_zb + b_zb) @ W_db)
-        hm = mx.tanh(d_h * (hm @ W_h) + d_x * (xt @ W_x) + d_b * b_main)
+        delta_b = mx.tanh((hh @ W_zb + b_zb) @ W_db)
+        hm = mx.tanh(d_h * (hm @ W_h) + d_x * (xt @ W_x) + b_main + delta_b)
         yt = hm @ W_out + b_out
         dhs.append(d_h[0])  # record cue +1 modulation
         ys.append(yt[:, 0])

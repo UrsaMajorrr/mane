@@ -260,3 +260,43 @@ def test_animate_hypernetworks_showcase(tmp_path):
         hold_end_frames=1,
     )
     assert saved.exists() and saved.stat().st_size > 1000
+
+
+def test_hyper_rnn_additive_dynamic_bias_and_dppn_leo():
+    """Verify HyperRNN dynamic bias modulates output even when b_main==0, and DPPN supports LEO gating."""
+    import numpy as np
+
+    hrnn = mane.HyperRNN(input_dim=2, hidden_dim=4, output_dim=1, hyper_hidden_dim=3, z_dim=2)
+    I, H, Hh, Z = 2, 4, 3, 2
+    n_hyper = (I + H) * Hh + Hh * Hh + Hh
+    n_z = 3 * (Hh * Z + Z)
+    n_d = 3 * (Z * H)
+    w_db_off = n_hyper + n_z + 2 * (Z * H)
+    b_main_off = n_hyper + n_z + n_d + I * H + H * H
+
+    p1 = mx.random.normal((1, hrnn.num_params), key=mx.random.key(0)) * 0.5
+    p1_np = np.asarray(p1, dtype=np.float32).copy()
+    p1_np[0, b_main_off : b_main_off + H] = 0.0
+    p2_np = p1_np.copy()
+    p2_np[0, w_db_off : w_db_off + Z * H] += 3.0
+
+    x_seq = mx.random.normal((4, 2, 2), key=mx.random.key(1))
+    y1 = hrnn.forward(mx.array(p1_np), x_seq)
+    y2 = hrnn.forward(mx.array(p2_np), x_seq)
+    mx.eval(y1, y2)
+    assert float(mx.max(mx.abs(y1 - y2)).item()) > 1e-2
+
+    # Differentiable LEO gating through DPPN.generate_weights
+    sub_leo = mane.Substrate.layered_1d([2, 4, 1], use_leo=True)
+    dppn = mane.DPPN(in_dim=sub_leo.cppn_input_dim, out_dim=2, hidden_dims=(12,))
+    x_in = mx.array([[0.0, 1.0], [1.0, 0.0]], dtype=mx.float32)
+
+    def loss_fn(model):
+        w = model.generate_weights(sub_leo)
+        out = mane.functional.batched_mlp_forward(w, x_in[None, ...], sub_leo.layer_sizes)
+        return mx.mean(mx.square(out - 1.0))
+
+    loss, grads = nn.value_and_grad(dppn, loss_fn)(dppn)
+    mx.eval(loss, grads)
+    max_g = max(float(mx.max(mx.abs(v)).item()) for _, v in nn.utils.tree_flatten(grads))
+    assert max_g > 1e-5
