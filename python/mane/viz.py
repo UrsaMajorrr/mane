@@ -2161,6 +2161,271 @@ def animate_es_hyperneat_evolution(
         plt.close(fig)
 
 
+def animate_hypernetworks_showcase(
+    hypernet_matrices: Sequence[Any],
+    hypernet_returns: Sequence[float],
+    hypernet_meta: str,
+    dct_matrices: Sequence[Any],
+    dct_spectra: Sequence[Any],
+    dct_returns: Sequence[float],
+    dct_meta: str,
+    dppn_images: Sequence[Any],
+    dppn_psnrs: Sequence[float],
+    dppn_steps: Sequence[int],
+    dppn_target: Any,
+    hrnn_modulations: Sequence[Any],
+    hrnn_outputs: Sequence[Any],
+    hrnn_mses: Sequence[float],
+    output_path: str | Path,
+    *,
+    title: str = "MANE — Indirect Encodings & HyperNetworks on Apple Silicon Metal",
+    fps: int = 10,
+    dpi: int = 92,
+    hold_end_frames: int = 16,
+) -> Path:
+    """Render a synchronized 2x2 comparison animation of all 4 indirect-encoding paradigms:
+      Top-Left:     Chunked HyperNetwork (Ha et al., 2016) generated 64x64 weight matrix.
+      Top-Right:    DCT Compressed Network Search (Koutnik et al., 2010) 2D IDCT weight matrix + spectrum.
+      Bottom-Left:  Differentiable PPN (Fernando et al., 2016) live RGB pattern synthesis via autodiff.
+      Bottom-Right: Dynamic HyperRNN (Ha et al., 2016) per-step fast-weight modulation d_h(t) & recall.
+    """
+    plt, animation, _, np = _require_viz_deps()
+
+    n_frames = len(dppn_images)
+    if n_frames == 0:
+        raise ValueError("Animation sequences must not be empty")
+
+    def _pick(seq, frac: float):
+        idx = min(len(seq) - 1, int(round(frac * (len(seq) - 1))))
+        return seq[idx], idx
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    amber = "#fb923c"
+
+    hnet_arrs = [np.asarray(m, dtype=np.float32) for m in hypernet_matrices]
+    dct_arrs = [np.asarray(m, dtype=np.float32) for m in dct_matrices]
+    dct_specs = [np.asarray(s, dtype=np.float32) for s in dct_spectra]
+    dppn_arrs = [np.clip(np.asarray(im, dtype=np.float32), 0.0, 1.0) for im in dppn_images]
+    target_np = np.clip(np.asarray(dppn_target, dtype=np.float32), 0.0, 1.0)
+    mod_arrs = [np.asarray(m, dtype=np.float32) for m in hrnn_modulations]
+    out_arrs = [np.asarray(o, dtype=np.float32) for o in hrnn_outputs]
+
+    frame_indices = list(range(n_frames)) + [n_frames - 1] * max(0, hold_end_frames)
+
+    fig = plt.figure(figsize=(14.2, 8.9), facecolor=bg)
+    gs = fig.add_gridspec(2, 2, left=0.05, right=0.97, top=0.89, bottom=0.06, wspace=0.16, hspace=0.26)
+    ax_hn = fig.add_subplot(gs[0, 0])
+
+    gs_tr = gs[0, 1].subgridspec(1, 2, width_ratios=[3.6, 1.0], wspace=0.08)
+    ax_dct = fig.add_subplot(gs_tr[0, 0])
+    ax_spec = fig.add_subplot(gs_tr[0, 1])
+
+    gs_bl = gs[1, 0].subgridspec(1, 2, width_ratios=[1.0, 1.0], wspace=0.06)
+    ax_dppn = fig.add_subplot(gs_bl[0, 0])
+    ax_tgt = fig.add_subplot(gs_bl[0, 1])
+
+    gs_br = gs[1, 1].subgridspec(2, 1, height_ratios=[1.05, 1.0], hspace=0.34)
+    ax_mod = fig.add_subplot(gs_br[0, 0])
+    ax_rec = fig.add_subplot(gs_br[1, 0])
+
+    fig.suptitle(title, color=fg, fontsize=13.8, fontweight="bold", y=0.965)
+    rec_ylim = max(1.65, max(float(np.max(np.abs(a))) for a in out_arrs) * 1.15)
+    dppn_max_step = int(dppn_steps[-1]) if len(dppn_steps) else 0
+
+    def _draw_frame(idx: int):
+        frac = idx / float(max(1, n_frames - 1))
+
+        # --- Top-Left: Static Chunked HyperNetwork ---
+        w_hn, i_hn = _pick(hnet_arrs, frac)
+        r_hn = float(hypernet_returns[i_hn])
+        solved_hn = r_hn >= 495.0
+        vmax_hn = max(0.25, float(np.percentile(np.abs(w_hn), 98)))
+
+        ax_hn.clear()
+        ax_hn.set_facecolor(panel_bg)
+        ax_hn.imshow(w_hn, cmap="coolwarm", vmin=-vmax_hn, vmax=vmax_hn, aspect="auto", interpolation="nearest")
+        ax_hn.set_title(
+            f"1. Chunked HyperNetwork (Ha et al., 2016)  |  {hypernet_meta}",
+            color=emerald if solved_hn else fg,
+            fontsize=9.8,
+            fontweight="bold",
+            pad=7,
+        )
+        ax_hn.set_xlabel("Target Layer Output Neuron (64)", color=muted, fontsize=8.2)
+        ax_hn.set_ylabel("Target Layer Input Neuron (64)", color=muted, fontsize=8.2)
+        ax_hn.tick_params(colors=muted, labelsize=7.5)
+        for sp in ax_hn.spines.values():
+            sp.set_color(emerald if solved_hn else "#334155")
+            sp.set_linewidth(1.8 if solved_hn else 1.0)
+        ax_hn.text(
+            0.03,
+            0.95,
+            f"Gen {i_hn + 1:2d}/{len(hnet_arrs)}  |  CartPole: {r_hn:5.1f}/500"
+            + ("  SOLVED" if solved_hn else ""),
+            transform=ax_hn.transAxes,
+            va="top",
+            ha="left",
+            color=emerald if solved_hn else fg,
+            fontsize=8.3,
+            fontweight="bold" if solved_hn else "normal",
+            family="monospace",
+            bbox={"facecolor": bg, "edgecolor": emerald if solved_hn else "#334155", "alpha": 0.88, "pad": 3.5},
+        )
+
+        # --- Top-Right: DCT Compressed Network Search ---
+        w_dct, i_dct = _pick(dct_arrs, frac)
+        spec_dct = dct_specs[i_dct]
+        r_dct = float(dct_returns[i_dct])
+        solved_dct = r_dct >= 495.0
+        vmax_dct = max(0.25, float(np.percentile(np.abs(w_dct), 98)))
+
+        ax_dct.clear()
+        ax_dct.set_facecolor(panel_bg)
+        ax_dct.imshow(w_dct, cmap="coolwarm", vmin=-vmax_dct, vmax=vmax_dct, aspect="auto", interpolation="nearest")
+        ax_dct.set_title(
+            f"2. Compressed Network Search — 2D DCT (Koutnik et al., 2010)  |  {dct_meta}",
+            color=emerald if solved_dct else fg,
+            fontsize=9.4,
+            fontweight="bold",
+            pad=7,
+        )
+        ax_dct.set_xlabel("Reconstructed Weight Col (64)", color=muted, fontsize=8.2)
+        ax_dct.set_ylabel("Reconstructed Weight Row (64)", color=muted, fontsize=8.2)
+        ax_dct.tick_params(colors=muted, labelsize=7.5)
+        for sp in ax_dct.spines.values():
+            sp.set_color(emerald if solved_dct else "#334155")
+            sp.set_linewidth(1.8 if solved_dct else 1.0)
+        ax_dct.text(
+            0.03,
+            0.95,
+            f"Gen {i_dct + 1:2d}/{len(dct_arrs)}  |  CartPole: {r_dct:5.1f}/500"
+            + ("  SOLVED" if solved_dct else ""),
+            transform=ax_dct.transAxes,
+            va="top",
+            ha="left",
+            color=emerald if solved_dct else fg,
+            fontsize=8.3,
+            fontweight="bold" if solved_dct else "normal",
+            family="monospace",
+            bbox={"facecolor": bg, "edgecolor": emerald if solved_dct else "#334155", "alpha": 0.88, "pad": 3.5},
+        )
+
+        ax_spec.clear()
+        ax_spec.set_facecolor(panel_bg)
+        s_max = max(0.25, float(np.max(np.abs(spec_dct))))
+        ax_spec.imshow(spec_dct, cmap="magma", vmin=-s_max, vmax=s_max, interpolation="nearest")
+        ax_spec.set_xticks([])
+        ax_spec.set_yticks([])
+        ax_spec.set_title("3×3 DCT\nCoeffs", color=gold, fontsize=8.2, fontweight="bold", pad=5)
+        for sp in ax_spec.spines.values():
+            sp.set_color(gold)
+            sp.set_linewidth(1.2)
+
+        # --- Bottom-Left: Differentiable PPN (DPPN) vs Target ---
+        img_d = dppn_arrs[idx]
+        psnr_d = float(dppn_psnrs[idx])
+        step_d = int(dppn_steps[idx])
+        crisp_d = psnr_d >= 35.0
+
+        ax_dppn.clear()
+        ax_dppn.set_facecolor(panel_bg)
+        ax_dppn.imshow(img_d, origin="upper")
+        ax_dppn.set_xticks([])
+        ax_dppn.set_yticks([])
+        ax_dppn.set_title(
+            f"3. DPPN (Fernando et al., 2016)  |  {psnr_d:5.2f} dB",
+            color=emerald if crisp_d else fg,
+            fontsize=9.2,
+            fontweight="bold",
+            pad=7,
+        )
+        for sp in ax_dppn.spines.values():
+            sp.set_color(emerald if crisp_d else "#334155")
+            sp.set_linewidth(1.8 if crisp_d else 1.0)
+        ax_dppn.text(
+            0.04,
+            0.95,
+            f"Step {step_d:3d}/{dppn_max_step}",
+            transform=ax_dppn.transAxes,
+            va="top",
+            ha="left",
+            color=emerald if crisp_d else fg,
+            fontsize=8.3,
+            fontweight="bold" if crisp_d else "normal",
+            family="monospace",
+            bbox={"facecolor": bg, "edgecolor": emerald if crisp_d else "#334155", "alpha": 0.88, "pad": 3.0},
+        )
+
+        ax_tgt.clear()
+        ax_tgt.set_facecolor(panel_bg)
+        ax_tgt.imshow(target_np, origin="upper")
+        ax_tgt.set_xticks([])
+        ax_tgt.set_yticks([])
+        ax_tgt.set_title("Target Emblem", color=gold, fontsize=9.2, fontweight="bold", pad=7)
+        for sp in ax_tgt.spines.values():
+            sp.set_color("#334155")
+            sp.set_linewidth(1.0)
+
+        # --- Bottom-Right: Dynamic HyperRNN (Fast Weights d_h(t) + Delayed Recall) ---
+        mod_m, i_hr = _pick(mod_arrs, frac)  # (H, T)
+        out_m = out_arrs[i_hr]               # (T, 2): col 0 = +1 cue, col 1 = -1 cue
+        mse_hr = float(hrnn_mses[i_hr])
+        solved_hr = mse_hr < 0.005
+
+        ax_mod.clear()
+        ax_mod.set_facecolor(panel_bg)
+        ax_mod.imshow(mod_m, cmap="plasma", vmin=0.0, vmax=2.0, aspect="auto", interpolation="nearest")
+        ax_mod.set_title(
+            f"4. Dynamic HyperRNN (Ha et al., 2016)  |  Fast-Weight Scale d_h(t)   MSE={mse_hr:.5f}",
+            color=emerald if solved_hr else fg,
+            fontsize=9.2,
+            fontweight="bold",
+            pad=5,
+        )
+        ax_mod.set_ylabel("Hidden Unit", color=muted, fontsize=7.8)
+        ax_mod.set_xticks(range(mod_m.shape[1]))
+        ax_mod.set_xticklabels([f"t={t}" for t in range(mod_m.shape[1])], fontsize=7.5)
+        ax_mod.tick_params(colors=muted, labelsize=7.5)
+        for sp in ax_mod.spines.values():
+            sp.set_color(emerald if solved_hr else "#334155")
+            sp.set_linewidth(1.5 if solved_hr else 1.0)
+
+        ax_rec.clear()
+        ax_rec.set_facecolor(panel_bg)
+        ts = np.arange(out_m.shape[0])
+        ax_rec.axhline(1.0, color=cyan, lw=1.0, ls="--", alpha=0.55)
+        ax_rec.axhline(-1.0, color=coral, lw=1.0, ls="--", alpha=0.55)
+        ax_rec.axhline(0.0, color="#334155", lw=0.7)
+        ax_rec.plot(ts, out_m[:, 0], "-o", color=cyan, lw=2.0, ms=4.5, label="cue +1 → recall")
+        ax_rec.plot(ts, out_m[:, 1], "-o", color=coral, lw=2.0, ms=4.5, label="cue -1 → recall")
+        ax_rec.scatter([ts[-1]], [out_m[-1, 0]], s=55, color=emerald if solved_hr else cyan, zorder=6)
+        ax_rec.scatter([ts[-1]], [out_m[-1, 1]], s=55, color=emerald if solved_hr else coral, zorder=6)
+        ax_rec.set_ylim(-rec_ylim, rec_ylim)
+        ax_rec.set_xlim(-0.2, ts[-1] + 0.35)
+        ax_rec.set_xticks(ts)
+        ax_rec.set_xticklabels(["cue"] + [f"hold {t}" for t in range(1, len(ts) - 1)] + ["recall"], fontsize=7.5)
+        ax_rec.set_ylabel("RNN Output", color=muted, fontsize=7.8)
+        ax_rec.tick_params(colors=muted, labelsize=7.5)
+        ax_rec.grid(True, color="#1e293b", lw=0.7)
+        ax_rec.legend(loc="center left", facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.5, framealpha=0.85)
+        for sp in ax_rec.spines.values():
+            sp.set_color(emerald if solved_hr else "#334155")
+            sp.set_linewidth(1.5 if solved_hr else 1.0)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -2170,6 +2435,7 @@ __all__ = [
     "animate_cppn_evolution",
     "animate_es_hyperneat_evolution",
     "animate_hyperneat_evolution",
+    "animate_hypernetworks_showcase",
     "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",

@@ -227,3 +227,36 @@ def test_dppn_differentiable_pattern_and_substrate_backprop():
     # 3. Also interoperates cleanly with mane.Policy for neuroevolution!
     pol = mane.Policy(dppn_sub)
     assert pol.num_params > 0
+
+
+def test_animate_hypernetworks_showcase(tmp_path):
+    """2x2 HyperNetworks / DCT / DPPN / HyperRNN showcase animation renders cleanly to GIF."""
+    import numpy as np
+
+    mats = [np.zeros((8, 8), dtype=np.float32), np.ones((8, 8), dtype=np.float32)]
+    specs = [np.zeros((3, 3), dtype=np.float32), np.eye(3, dtype=np.float32)]
+    imgs = [np.zeros((16, 16, 3), dtype=np.float32), np.ones((16, 16, 3), dtype=np.float32) * 0.5]
+    mods = [np.ones((4, 4), dtype=np.float32), np.ones((4, 4), dtype=np.float32) * 1.5]
+    outs = [np.zeros((4, 2), dtype=np.float32), np.array([[1, -1], [1, -1], [1, -1], [1, -1]], dtype=np.float32)]
+
+    saved = mane.viz.animate_hypernetworks_showcase(
+        mats,
+        [100.0, 500.0],
+        "4.3x",
+        mats,
+        specs,
+        [50.0, 500.0],
+        "144x",
+        imgs,
+        [10.0, 38.0],
+        [1, 400],
+        imgs[1],
+        mods,
+        outs,
+        [0.5, 0.0001],
+        tmp_path / "hnet_showcase.gif",
+        fps=5,
+        dpi=60,
+        hold_end_frames=1,
+    )
+    assert saved.exists() and saved.stat().st_size > 1000
