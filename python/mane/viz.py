@@ -2616,6 +2616,326 @@ def animate_robots_showcase(
         plt.close(fig)
 
 
+def animate_novelty_search_maze(
+    maze_spec: Any,
+    obj_history: list[dict[str, Any]],
+    nov_history: list[dict[str, Any]],
+    obj_best_traj: Any,
+    nov_best_traj: Any,
+    output_path: str | Path,
+    *,
+    fps: int = 12,
+    dpi: int = 125,
+    rollout_frames: int = 44,
+    hold_end_frames: int = 16,
+) -> Path:
+    """Render side-by-side Lehman & Stanley (2011) Objective-Based NEAT vs. Pure Novelty Search
+    on the deceptive Hard Maze, followed by a live winning-champion laser-rangefinder rollout.
+
+    Each entry in ``obj_history`` / ``nov_history`` is a dict with keys:
+      - ``gen`` (int): generation index
+      - ``pop_xy`` (np.ndarray, shape (P, 2)): final robot positions of that generation
+      - ``archive_xy`` (np.ndarray, shape (A, 2)): novelty archive descriptors (empty for Objective)
+      - ``best_dist`` (float): best Euclidean distance to goal so far
+      - ``coverage`` (float): percentage [0, 100] of visited maze grid cells
+      - ``solved`` (bool): whether the goal has been reached
+    """
+    plt, animation, _, np = _require_viz_deps()
+    import matplotlib.gridspec as gridspec
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#fbbf24"
+    violet = "#a78bfa"
+
+    walls = np.asarray(maze_spec.walls, dtype=np.float32)
+    sx, sy = float(maze_spec.start_x), float(maze_spec.start_y)
+    gx, gy = float(maze_spec.goal_x), float(maze_spec.goal_y)
+    gr = float(maze_spec.goal_radius)
+    sr = float(maze_spec.sensor_range)
+
+    obj_poses = np.asarray(obj_best_traj.poses, dtype=np.float32)
+    obj_rays = np.asarray(obj_best_traj.rangefinders, dtype=np.float32)
+    nov_poses = np.asarray(nov_best_traj.poses, dtype=np.float32)
+    nov_rays = np.asarray(nov_best_traj.rangefinders, dtype=np.float32)
+    ray_angles = np.array([-math.pi / 2, -math.pi / 4, -math.pi / 12, math.pi / 12, math.pi / 4, math.pi / 2])
+
+    n_evo = min(len(obj_history), len(nov_history))
+    if n_evo == 0:
+        raise ValueError("animate_novelty_search_maze requires non-empty history")
+
+    # Precompute cumulative explored endpoints for Objective Search
+    obj_cum_xy: list[np.ndarray] = []
+    acc_obj: list[np.ndarray] = []
+    for h in obj_history[:n_evo]:
+        acc_obj.append(np.asarray(h["pop_xy"], dtype=np.float32))
+        pts = np.concatenate(acc_obj, axis=0)
+        # Keep scatter fast while preserving dense trap cluster visibility
+        if len(pts) > 1800:
+            step = max(1, len(pts) // 1800)
+            pts = pts[::step]
+        obj_cum_xy.append(pts)
+
+    gens = np.array([h["gen"] for h in nov_history[:n_evo]], dtype=np.int32)
+    obj_dists = np.array([h["best_dist"] for h in obj_history[:n_evo]], dtype=np.float32)
+    nov_dists = np.array([h["best_dist"] for h in nov_history[:n_evo]], dtype=np.float32)
+    obj_covs = np.array([h["coverage"] for h in obj_history[:n_evo]], dtype=np.float32)
+    nov_covs = np.array([h["coverage"] for h in nov_history[:n_evo]], dtype=np.float32)
+
+    # Build frame schedule: ("evo", idx) then ("rollout", frac) then hold final frame
+    frames: list[tuple[str, float]] = [("evo", float(i)) for i in range(n_evo)]
+    for k in range(rollout_frames):
+        frames.append(("rollout", k / max(1, rollout_frames - 1)))
+    for _ in range(hold_end_frames):
+        frames.append(("rollout", 1.0))
+
+    fig = plt.figure(figsize=(13.6, 7.8), facecolor=bg)
+    gs = gridspec.GridSpec(
+        2,
+        2,
+        height_ratios=[3.35, 1.35],
+        hspace=0.28,
+        wspace=0.18,
+        left=0.05,
+        right=0.97,
+        top=0.83,
+        bottom=0.08,
+    )
+    ax_obj = fig.add_subplot(gs[0, 0])
+    ax_nov = fig.add_subplot(gs[0, 1])
+    ax_dist = fig.add_subplot(gs[1, 0])
+    ax_cov = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE Novelty Search vs. Objective-Based NEAT  —  Deceptive Hard Maze (Lehman & Stanley, 2011)",
+        color=fg,
+        fontsize=12.8,
+        fontweight="bold",
+        y=0.965,
+    )
+    subtitle_txt = fig.text(
+        0.5,
+        0.915,
+        "",
+        ha="center",
+        va="center",
+        color=muted,
+        fontsize=9.4,
+    )
+
+    def _draw_maze_base(ax, border_col: str, border_lw: float):
+        ax.clear()
+        ax.set_facecolor(panel_bg)
+        # Subtle deceptive trap highlight right beneath the goal
+        trap_rect = plt.Rectangle(
+            (0.005, 0.22),
+            0.17,
+            0.59,
+            facecolor=coral,
+            alpha=0.06,
+            edgecolor="none",
+            zorder=1,
+        )
+        ax.add_patch(trap_rect)
+        ax.text(
+            0.09,
+            0.52,
+            "TRAP",
+            ha="center",
+            va="center",
+            color=coral,
+            alpha=0.35,
+            fontsize=8.0,
+            fontweight="bold",
+            rotation=90,
+            zorder=1,
+        )
+        for x1, y1, x2, y2 in walls:
+            ax.plot([x1, x2], [y1, y2], color="#cbd5e1", lw=2.3, solid_capstyle="round", zorder=3)
+        # Goal zone & start marker
+        ax.add_patch(
+            plt.Circle((gx, gy), gr, facecolor=emerald, edgecolor=emerald, alpha=0.22, lw=1.6, zorder=2)
+        )
+        ax.scatter([gx], [gy], s=175, marker="*", color=emerald, edgecolors=bg, lw=0.8, zorder=9)
+        ax.scatter([sx], [sy], s=58, color=cyan, edgecolors=bg, lw=1.0, zorder=8)
+        ax.set_xlim(-0.03, 1.03)
+        ax.set_ylim(-0.03, 1.03)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_color(border_col)
+            sp.set_linewidth(border_lw)
+
+    def _draw_robot_with_rays(ax, poses, rays, idx, trail_col, body_col):
+        if idx > 0:
+            ax.plot(poses[: idx + 1, 0], poses[: idx + 1, 1], color=trail_col, lw=2.4, alpha=0.92, zorder=6)
+        rx, ry, rth = float(poses[idx, 0]), float(poses[idx, 1]), float(poses[idx, 2])
+        for r_i, ang_off in enumerate(ray_angles):
+            dist_r = float(rays[idx, r_i]) * sr
+            ex = rx + dist_r * math.cos(rth + ang_off)
+            ey = ry + dist_r * math.sin(rth + ang_off)
+            ax.plot([rx, ex], [ry, ey], color=gold, lw=1.1, alpha=0.55, zorder=7)
+        ax.add_patch(plt.Circle((rx, ry), 0.026, facecolor=body_col, edgecolor=bg, lw=1.2, zorder=10))
+        ax.plot(
+            [rx, rx + 0.042 * math.cos(rth)],
+            [ry, ry + 0.042 * math.sin(rth)],
+            color=bg,
+            lw=2.0,
+            zorder=11,
+        )
+
+    def _draw_frame(frame_spec: tuple[str, float]):
+        phase, val = frame_spec
+        if phase == "evo":
+            idx = int(val)
+            h_o = obj_history[idx]
+            h_n = nov_history[idx]
+            cur_gen = int(h_n["gen"])
+            n_solved = bool(h_n["solved"])
+            o_solved = bool(h_o["solved"])
+            subtitle_txt.set_text(
+                f"Phase 1: Evolution (Gen {cur_gen:3d}/{int(gens[-1])})   •   "
+                f"Metal k-NN Novelty Archive: {len(h_n['archive_xy'])} behaviors   •   "
+                f"Zero goal fitness used on right!"
+            )
+
+            # Left: Objective-Based NEAT
+            _draw_maze_base(ax_obj, coral if not o_solved else emerald, 1.5)
+            cum_o = obj_cum_xy[idx]
+            if len(cum_o) > 0:
+                ax_obj.scatter(cum_o[:, 0], cum_o[:, 1], s=10, color=coral, alpha=0.22, edgecolors="none", zorder=4)
+            pop_o = np.asarray(h_o["pop_xy"], dtype=np.float32)
+            ax_obj.scatter(pop_o[:, 0], pop_o[:, 1], s=22, color="#fda4af", edgecolors=coral, lw=0.6, alpha=0.85, zorder=5)
+            ax_obj.set_title(
+                f"Objective-Based NEAT (Goal Proximity)\n"
+                f"Best Dist: {h_o['best_dist']:.3f}  |  Coverage: {h_o['coverage']:.0f}%  |  "
+                f"{'SOLVED' if o_solved else 'TRAPPED IN CUL-DE-SAC'}",
+                color=emerald if o_solved else coral,
+                fontsize=9.6,
+                fontweight="bold",
+                pad=7,
+            )
+
+            # Right: Pure Novelty Search (NEAT)
+            _draw_maze_base(ax_nov, emerald if n_solved else cyan, 2.0 if n_solved else 1.4)
+            arc_n = np.asarray(h_n["archive_xy"], dtype=np.float32)
+            if len(arc_n) > 0:
+                age = np.linspace(0.0, 1.0, len(arc_n))
+                ax_nov.scatter(
+                    arc_n[:, 0],
+                    arc_n[:, 1],
+                    c=age,
+                    cmap="cool",
+                    s=26,
+                    alpha=0.82,
+                    edgecolors=bg,
+                    linewidths=0.35,
+                    zorder=4,
+                )
+            pop_n = np.asarray(h_n["pop_xy"], dtype=np.float32)
+            ax_nov.scatter(pop_n[:, 0], pop_n[:, 1], s=20, color="#ffffff", edgecolors=cyan, lw=0.7, alpha=0.85, zorder=5)
+            ax_nov.set_title(
+                f"Pure Novelty Search (NEAT, k=15 Archive)\n"
+                f"Best Dist: {h_n['best_dist']:.3f}  |  Coverage: {h_n['coverage']:.0f}%  |  "
+                f"{'GOAL REACHED!' if n_solved else 'EXPLORING MAZE'}",
+                color=emerald if n_solved else cyan,
+                fontsize=9.6,
+                fontweight="bold",
+                pad=7,
+            )
+            curve_end = idx + 1
+        else:
+            frac = float(val)
+            io = min(len(obj_poses) - 1, int(round(frac * (len(obj_poses) - 1))))
+            in_ = min(len(nov_poses) - 1, int(round(frac * (len(nov_poses) - 1))))
+            h_o = obj_history[n_evo - 1]
+            h_n = nov_history[n_evo - 1]
+            n_reached_now = bool(nov_best_traj.reached_goal) and (in_ >= len(nov_poses) - 1)
+            subtitle_txt.set_text(
+                f"Phase 2: Champion Rollout Replay (Step {in_:3d}/{len(nov_poses) - 1})   •   "
+                f"Objective Champion Stuck in Trap vs. Novelty Champion Solving Hard Maze!"
+            )
+
+            # Left: Objective Champion stuck in trap
+            _draw_maze_base(ax_obj, coral, 1.6)
+            cum_o = obj_cum_xy[n_evo - 1]
+            if len(cum_o) > 0:
+                ax_obj.scatter(cum_o[:, 0], cum_o[:, 1], s=8, color=coral, alpha=0.14, edgecolors="none", zorder=4)
+            _draw_robot_with_rays(ax_obj, obj_poses, obj_rays, io, coral, coral)
+            ax_obj.set_title(
+                f"Objective Champion Replay  (Step {io:3d}/{len(obj_poses) - 1})\n"
+                f"Final Dist: {obj_best_traj.final_dist:.3f}  |  PERMANENTLY TRAPPED",
+                color=coral,
+                fontsize=9.6,
+                fontweight="bold",
+                pad=7,
+            )
+
+            # Right: Novelty Champion solving the maze!
+            _draw_maze_base(ax_nov, emerald if n_reached_now else cyan, 2.2 if n_reached_now else 1.5)
+            arc_n = np.asarray(h_n["archive_xy"], dtype=np.float32)
+            if len(arc_n) > 0:
+                age = np.linspace(0.0, 1.0, len(arc_n))
+                ax_nov.scatter(arc_n[:, 0], arc_n[:, 1], c=age, cmap="cool", s=16, alpha=0.35, edgecolors="none", zorder=4)
+            _draw_robot_with_rays(ax_nov, nov_poses, nov_rays, in_, emerald, emerald if n_reached_now else cyan)
+            ax_nov.set_title(
+                f"Novelty Search Champion Replay  (Step {in_:3d}/{len(nov_poses) - 1})\n"
+                f"{'GOAL REACHED!' if n_reached_now else 'NAVIGATING SWITCHBACKS'}  |  Archive: {len(arc_n)} behaviors",
+                color=emerald if n_reached_now else cyan,
+                fontsize=9.6,
+                fontweight="bold",
+                pad=7,
+            )
+            curve_end = n_evo
+
+        # --- Bottom-Left: Best Distance to Goal ---
+        ax_dist.clear()
+        ax_dist.set_facecolor(panel_bg)
+        ax_dist.axhline(gr, color=emerald, lw=1.1, ls="--", alpha=0.75, label="Goal Radius (0.05)")
+        ax_dist.plot(gens[:curve_end], obj_dists[:curve_end], color=coral, lw=2.3, label="Objective NEAT (trapped @ 0.115)")
+        ax_dist.plot(gens[:curve_end], nov_dists[:curve_end], color=emerald, lw=2.5, label="Pure Novelty Search")
+        ax_dist.set_xlim(int(gens[0]), max(int(gens[-1]), int(gens[0]) + 1))
+        y_hi = max(0.20, float(max(obj_dists.max(), nov_dists.max())) * 1.45)
+        ax_dist.set_ylim(0.0, min(0.95, y_hi))
+        ax_dist.set_xlabel("Generation", color=muted, fontsize=8.5)
+        ax_dist.set_ylabel("Best Dist to Goal", color=muted, fontsize=8.5)
+        ax_dist.set_title("Best Distance to Goal (Breaking the Deceptive Cul-de-Sac Barrier)", color=fg, fontsize=9.2, fontweight="bold", pad=5)
+        ax_dist.tick_params(colors=muted, labelsize=8.0)
+        ax_dist.grid(True, color="#1e293b", lw=0.7)
+        ax_dist.legend(loc="upper right", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        for sp in ax_dist.spines.values():
+            sp.set_color("#334155")
+
+        # --- Bottom-Right: Spatial Coverage (%) ---
+        ax_cov.clear()
+        ax_cov.set_facecolor(panel_bg)
+        ax_cov.plot(gens[:curve_end], obj_covs[:curve_end], color=coral, lw=2.2, label="Objective NEAT")
+        ax_cov.plot(gens[:curve_end], nov_covs[:curve_end], color=cyan, lw=2.4, label="Pure Novelty Search")
+        ax_cov.fill_between(gens[:curve_end], nov_covs[:curve_end], color=cyan, alpha=0.14)
+        ax_cov.set_xlim(int(gens[0]), max(int(gens[-1]), int(gens[0]) + 1))
+        ax_cov.set_ylim(0.0, 100.0)
+        ax_cov.set_xlabel("Generation", color=muted, fontsize=8.5)
+        ax_cov.set_ylabel("Maze Cells Visited (%)", color=muted, fontsize=8.5)
+        ax_cov.set_title("Behavioral Diversity: Maze Coverage Over Generations", color=fg, fontsize=9.2, fontweight="bold", pad=5)
+        ax_cov.tick_params(colors=muted, labelsize=8.0)
+        ax_cov.grid(True, color="#1e293b", lw=0.7)
+        ax_cov.legend(loc="upper left", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=8.0)
+        for sp in ax_cov.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frames, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -2629,6 +2949,7 @@ __all__ = [
     "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
+    "animate_novelty_search_maze",
     "animate_robots_showcase",
     "record_2d_optimization",
     "record_cartpole_episode",

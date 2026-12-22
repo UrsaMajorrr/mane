@@ -11,6 +11,7 @@
 #include "mane/hyperneat.hpp"
 #include "mane/hypernetwork.hpp"
 #include "mane/neat.hpp"
+#include "mane/novelty.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -908,4 +909,54 @@ NB_MODULE(_core, m) {
       nb::arg("rng_key"),
       nb::arg("num_segments") = 8,
       nb::arg("max_steps") = 200);
+
+  // --------------------------------------------------------------------------
+  // Novelty Search & NSLC (Lehman & Stanley, 2008 / 2011; Conti et al., 2018)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::NoveltyConfig>(m, "NoveltyConfig")
+      .def(nb::init<>())
+      .def_rw("descriptor_dim", &mane::NoveltyConfig::descriptor_dim)
+      .def_rw("k", &mane::NoveltyConfig::k)
+      .def_rw("threshold_init", &mane::NoveltyConfig::threshold_init)
+      .def_rw("threshold_min", &mane::NoveltyConfig::threshold_min)
+      .def_rw("threshold_max", &mane::NoveltyConfig::threshold_max)
+      .def_rw("threshold_inc", &mane::NoveltyConfig::threshold_inc)
+      .def_rw("threshold_dec", &mane::NoveltyConfig::threshold_dec)
+      .def_rw("target_add_high", &mane::NoveltyConfig::target_add_high)
+      .def_rw("adjust_gens", &mane::NoveltyConfig::adjust_gens)
+      .def_rw("archive_add_prob", &mane::NoveltyConfig::archive_add_prob)
+      .def_rw("max_archive_size", &mane::NoveltyConfig::max_archive_size)
+      .def_rw("max_add_per_gen", &mane::NoveltyConfig::max_add_per_gen);
+
+  nb::class_<mane::NoveltyState>(m, "NoveltyState")
+      .def_ro("archive_descriptors", &mane::NoveltyState::archive_descriptors)
+      .def_ro("archive_fitness", &mane::NoveltyState::archive_fitness)
+      .def_ro("archive_size", &mane::NoveltyState::archive_size)
+      .def_ro("threshold", &mane::NoveltyState::threshold)
+      .def_ro("gens_since_add", &mane::NoveltyState::gens_since_add)
+      .def_ro("total_added", &mane::NoveltyState::total_added)
+      .def_ro("generation", &mane::NoveltyState::generation);
+
+  m.def("novelty_init", &mane::novelty_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def(
+      "novelty_score",
+      &mane::novelty_score,
+      nb::arg("state"),
+      nb::arg("descriptors"),
+      nb::arg("config"),
+      nb::arg("fitness") = nb::none());
+  m.def(
+      "novelty_update",
+      &mane::novelty_update,
+      nb::arg("state"),
+      nb::arg("descriptors"),
+      nb::arg("config"),
+      nb::arg("fitness") = nb::none());
+  m.def(
+      "novelty_update_inplace",
+      &mane::novelty_update_inplace,
+      nb::arg("state"),
+      nb::arg("descriptors"),
+      nb::arg("config"),
+      nb::arg("fitness") = nb::none());
 }

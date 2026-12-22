@@ -1232,21 +1232,35 @@ MazeSpec maze_preset(const std::string& name) {
     spec.goal_x = 0.86f;
     spec.goal_y = 0.84f;
   } else if (name == "hard") {
-    // Lehman & Stanley (2011) deceptive cul-de-sac trapping greedy hill-climbers right under goal
+    // Lehman & Stanley (2011) deceptive Hard Maze:
+    // Greedy path drives straight north from Start=(0.09, 0.09) into deep cul-de-sacs directly
+    // beneath Goal=(0.10, 0.91) (Trap 1 reaches dist=0.11, fit=0.87!), while the true route must
+    // ignore Trap 1 & Trap 2, drive AWAY from the goal to the far bottom-right, avoid the outer-right
+    // dead-end (Trap 3), traverse 3 switchbacks, and cross the top hall to reach the goal.
     std::vector<float> inner = {
-        // Deceptive U-pocket right below goal (0.85, 0.86)
-        0.48f, 0.72f, 1.00f, 0.72f,
-        0.48f, 0.38f, 0.48f, 0.72f,
-        // Lower baffle forcing detour to the left corridor
-        0.22f, 0.28f, 0.82f, 0.28f,
-        0.22f, 0.28f, 0.22f, 0.82f,
+        // Ceiling beneath Goal & deceptive traps (entry to top hall only at x in [0.68, 0.84])
+        0.00f, 0.82f, 0.68f, 0.82f,
+        // Trap 1 right divider (dead-end directly beneath the goal)
+        0.18f, 0.18f, 0.18f, 0.82f,
+        // Trap 2 right divider (second deceptive northbound cul-de-sac)
+        0.36f, 0.18f, 0.36f, 0.82f,
+        // Bottom hall ceiling (forces path away from goal to far right x > 0.84)
+        0.36f, 0.18f, 0.84f, 0.18f,
+        // Trap 3 outer-right dead-end wall (breaks naive outer-perimeter wall-following)
+        0.84f, 0.34f, 0.84f, 1.00f,
+        // Three alternating inner switchbacks
+        0.52f, 0.34f, 0.84f, 0.34f,
+        0.36f, 0.50f, 0.68f, 0.50f,
+        0.52f, 0.66f, 0.84f, 0.66f,
     };
     w.insert(w.end(), inner.begin(), inner.end());
-    spec.start_x = 0.12f;
-    spec.start_y = 0.12f;
-    spec.start_heading = 0.3f;
-    spec.goal_x = 0.86f;
-    spec.goal_y = 0.86f;
+    spec.start_x = 0.09f;
+    spec.start_y = 0.09f;
+    spec.start_heading = 1.57f;  // Facing straight north into Trap 1!
+    spec.goal_x = 0.10f;
+    spec.goal_y = 0.91f;
+    spec.goal_radius = 0.05f;
+    spec.sensor_range = 0.30f;
   } else {
     throw std::invalid_argument("Unknown maze preset '" + name + "' (expected 'open', 'medium', or 'hard')");
   }

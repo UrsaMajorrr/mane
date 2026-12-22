@@ -8,6 +8,7 @@ from mane.es_hyperneat import ESHyperNEAT
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.neat import NEAT
+from mane.novelty import NoveltyArchive, NoveltySearch
 from mane.policy import Policy
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
@@ -29,6 +30,8 @@ __all__ = [
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",
     "NEAT",
+    "NoveltyArchive",
+    "NoveltySearch",
     "OctopusArm",
     "OpenAIES",
     "PlanarWalker",
