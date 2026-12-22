@@ -66,4 +66,37 @@ mx::array cartpole_rollout_mlp(
     int num_episodes = 4,
     int max_steps = 500);
 
+// ============================================================================
+// Multi-Agent Cooperative Pursuit / Predator-Prey Benchmark (Metal + CPU)
+//   K predators (6D observation -> 2D velocity) cooperatively flank & capture
+//   an evading prey in [-1, 1]^2. Rewards fast capture + angular encirclement.
+// ============================================================================
+
+struct MultiAgentPursuitTrajectory {
+  mx::array agent_positions;  // (T, K, 2) float32
+  mx::array prey_positions;   // (T, 2) float32
+  bool captured = false;
+  int capture_step = 0;
+  float total_return = 0.0f;
+};
+
+/// Evaluate a population of multi-agent teams `(P, K, params_per_agent)` on
+/// Cooperative Pursuit in a single Metal GPU dispatch (with exact CPU fallback).
+/// Each agent MLP must have input size 6 and output size 2.
+/// Returns mean episode return of shape `(P,)` float32.
+mx::array multiagent_pursuit_rollout(
+    const mx::array& team_params,
+    const std::vector<int>& layer_sizes,
+    const mx::array& rng_key,
+    int num_episodes = 4,
+    int max_steps = 160);
+
+/// Record a full single-episode trajectory for a single team `(K, params_per_agent)`
+/// (or `(1, K, params_per_agent)`) for visualization and analysis.
+MultiAgentPursuitTrajectory multiagent_pursuit_record(
+    const mx::array& team_params,
+    const std::vector<int>& layer_sizes,
+    const mx::array& rng_key,
+    int max_steps = 160);
+
 } // namespace mane

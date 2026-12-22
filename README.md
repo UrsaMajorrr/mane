@@ -13,12 +13,15 @@ A minimal, high-performance neuroevolution library for Apple Silicon built with 
   <img src="assets/hyperneat_evolution.gif" width="98%" alt="HyperNEAT CPPN, Receptive Field & Zero-Shot 65,792-Weight 16x16 Scaling" />
 </p>
 <p align="center">
+  <img src="assets/multiagent_hyperneat_evolution.gif" width="98%" alt="Multiagent HyperNEAT Team Formation & Zero-Shot K=4 to K=8 Scaling on Metal GPU" />
+</p>
+<p align="center">
   <img src="assets/cppn_evolution.gif" width="98%" alt="Standalone RGB CPPN Compositional Pattern Evolution on Metal GPU" />
 </p>
 
-- **C++20 + JIT Metal Functional Core (`csrc/mane/`)**: Pure functional `init` / `ask` / `tell` strategies (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`), **NEAT** (Stanley & Miikkulainen 2002 topology-evolving networks with global innovation tracking, speciation, and topologically-sorted CSR Metal evaluation), **HyperNEAT** (Stanley et al. 2009 geometric CPPN-to-substrate encoding with single-dispatch Metal decoding, LEO gating, and zero-shot resolution scaling), **CPPN** (standalone compositional pattern producing networks with 11 geometric basis activations and a **1.56B–2.02B px/sec** zero-coordinate-buffer 2D Metal renderer), fused Metal kernels (`mlx::core::fast::metal_kernel` with transparent CPU fallback), black-box optimization suite (Sphere, Rosenbrock, Rastrigin), and single-dispatch Metal CartPole rollout engines (**1.34B env steps/sec** for MLPs, **64.5M env steps/sec** for HyperNEAT).
+- **C++20 + JIT Metal Functional Core (`csrc/mane/`)**: Pure functional `init` / `ask` / `tell` strategies (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`), **NEAT** (Stanley & Miikkulainen 2002 topology-evolving networks with global innovation tracking, speciation, and topologically-sorted CSR Metal evaluation), **HyperNEAT** (Stanley et al. 2009 geometric CPPN-to-substrate encoding with single-dispatch Metal decoding, LEO gating, and zero-shot resolution scaling), **Multiagent HyperNEAT** (D'Ambrosio & Stanley 2008/2013 single-CPPN heterogeneous team encoding over 1D/2D/ring team geometries with zero-shot team-size scaling and a **282K+ episodes/sec** Metal Cooperative Pursuit engine), **CPPN** (standalone compositional pattern producing networks with 11 geometric basis activations and a **1.56B–2.02B px/sec** zero-coordinate-buffer 2D Metal renderer), fused Metal kernels (`mlx::core::fast::metal_kernel` with transparent CPU fallback), black-box optimization suite (Sphere, Rosenbrock, Rastrigin), and single-dispatch Metal CartPole rollout engines (**1.34B env steps/sec** for MLPs, **64.5M env steps/sec** for HyperNEAT).
 - **Zero-Copy Python Bindings (`csrc/bindings.cpp`)**: Built with `nanobind` sharing MLX's `NB_DOMAIN mlx` so `mlx::core::array` passes between Python and C++ with zero copies and full lazy-graph preservation.
-- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`, `NEAT`, `HyperNEAT`, `Substrate`, `CPPN`) exposing `.ask()`, `.tell(...)`, and `.state`, `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes, and `mane.viz` for optimization & topology animations.
+- **Thin OO Python Frontend (`python/mane/`)**: PyTorch/MLX-idiomatic strategy classes (`SimpleGA`, `OpenAIES`, `SNES`, `CMAES`, `NEAT`, `HyperNEAT`, `Substrate`, `MultiAgentHyperNEAT`, `MultiAgentSubstrate`, `CPPN`) exposing `.ask()`, `.tell(...)`, and `.state`, `mane.Policy(mlx.nn.Module)` for flattening/unflattening and `mx.vmap` batched forward passes, and `mane.viz` for optimization & topology animations.
 
 ## Quickstart
 
@@ -34,6 +37,7 @@ python examples/benchmark_blackbox.py
 python examples/train_cartpole.py
 python examples/train_neat.py
 python examples/train_hyperneat.py
+python examples/train_multiagent_hyperneat.py
 python examples/profile_mane.py
 
 # Render optimization animations (requires: uv pip install -e '.[viz]')
@@ -41,6 +45,7 @@ python examples/animate_2d.py
 python examples/animate_cartpole.py
 python examples/animate_neat.py
 python examples/animate_hyperneat.py
+python examples/animate_multiagent_hyperneat.py
 python examples/animate_cppn.py
 ```
 

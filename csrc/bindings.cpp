@@ -358,6 +358,29 @@ NB_MODULE(_core, m) {
       nb::arg("num_episodes") = 4,
       nb::arg("max_steps") = 500);
 
+  nb::class_<mane::MultiAgentPursuitTrajectory>(m, "MultiAgentPursuitTrajectory")
+      .def_ro("agent_positions", &mane::MultiAgentPursuitTrajectory::agent_positions)
+      .def_ro("prey_positions", &mane::MultiAgentPursuitTrajectory::prey_positions)
+      .def_ro("captured", &mane::MultiAgentPursuitTrajectory::captured)
+      .def_ro("capture_step", &mane::MultiAgentPursuitTrajectory::capture_step)
+      .def_ro("total_return", &mane::MultiAgentPursuitTrajectory::total_return);
+
+  m.def(
+      "multiagent_pursuit_rollout",
+      &mane::multiagent_pursuit_rollout,
+      nb::arg("team_params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 160);
+  m.def(
+      "multiagent_pursuit_record",
+      &mane::multiagent_pursuit_record,
+      nb::arg("team_params"),
+      nb::arg("layer_sizes"),
+      nb::arg("rng_key"),
+      nb::arg("max_steps") = 160);
+
   // --------------------------------------------------------------------------
   // NEAT (Topology-Evolving NeuroEvolution with Fused Metal CSR Evaluation)
   // --------------------------------------------------------------------------
@@ -395,8 +418,14 @@ NB_MODULE(_core, m) {
       .def_rw("innovation", &mane::NeatConnGene::innovation);
 
   nb::class_<mane::NeatGenome>(m, "NeatGenome")
-      .def_ro("nodes", &mane::NeatGenome::nodes)
-      .def_ro("connections", &mane::NeatGenome::connections)
+      .def_prop_ro(
+          "nodes",
+          [](const mane::NeatGenome& g) { return g.nodes; },
+          nb::rv_policy::copy)
+      .def_prop_ro(
+          "connections",
+          [](const mane::NeatGenome& g) { return g.connections; },
+          nb::rv_policy::copy)
       .def_ro("fitness", &mane::NeatGenome::fitness)
       .def_ro("species_id", &mane::NeatGenome::species_id)
       .def_prop_ro("num_hidden", &mane::NeatGenome::num_hidden)
@@ -452,7 +481,10 @@ NB_MODULE(_core, m) {
       .def_ro("max_conns", &mane::NeatBatch::max_conns);
 
   nb::class_<mane::NeatState>(m, "NeatState")
-      .def_ro("population", &mane::NeatState::population)
+      .def_prop_ro(
+          "population",
+          [](const mane::NeatState& s) { return s.population; },
+          nb::rv_policy::copy)
       .def_prop_ro(
           "best_genome",
           [](const mane::NeatState& s) { return s.best_genome; },
@@ -533,6 +565,51 @@ NB_MODULE(_core, m) {
       "hyperneat_substrate_forward",
       &mane::hyperneat_substrate_forward,
       nb::arg("params"),
+      nb::arg("x"),
+      nb::arg("layer_sizes"),
+      nb::arg("output_activation") = mane::NeatActivation::Identity);
+
+  // --------------------------------------------------------------------------
+  // Multiagent HyperNEAT (Single-CPPN Heterogeneous Team Encoding)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::MultiAgentSubstrate>(m, "MultiAgentSubstrate")
+      .def_ro("layer_sizes", &mane::MultiAgentSubstrate::layer_sizes)
+      .def_ro("num_agents", &mane::MultiAgentSubstrate::num_agents)
+      .def_ro("coord_dim", &mane::MultiAgentSubstrate::coord_dim)
+      .def_ro("agent_coord_dim", &mane::MultiAgentSubstrate::agent_coord_dim)
+      .def_ro("cppn_input_dim", &mane::MultiAgentSubstrate::cppn_input_dim)
+      .def_ro("params_per_agent", &mane::MultiAgentSubstrate::params_per_agent)
+      .def_ro("total_params", &mane::MultiAgentSubstrate::total_params)
+      .def_ro("include_distance", &mane::MultiAgentSubstrate::include_distance)
+      .def_ro("query_bias", &mane::MultiAgentSubstrate::query_bias)
+      .def_ro("use_leo", &mane::MultiAgentSubstrate::use_leo)
+      .def_ro("weight_threshold", &mane::MultiAgentSubstrate::weight_threshold)
+      .def_ro("weight_scale", &mane::MultiAgentSubstrate::weight_scale)
+      .def_ro("bias_scale", &mane::MultiAgentSubstrate::bias_scale)
+      .def_ro("agent_coords", &mane::MultiAgentSubstrate::agent_coords)
+      .def_ro("queries", &mane::MultiAgentSubstrate::queries)
+      .def_ro("is_bias", &mane::MultiAgentSubstrate::is_bias);
+
+  m.def(
+      "hyperneat_make_multiagent_substrate",
+      &mane::hyperneat_make_multiagent_substrate,
+      nb::arg("layer_coords"),
+      nb::arg("agent_coords"),
+      nb::arg("include_distance") = true,
+      nb::arg("query_bias") = true,
+      nb::arg("use_leo") = false,
+      nb::arg("weight_threshold") = 0.2f,
+      nb::arg("weight_scale") = 3.0f,
+      nb::arg("bias_scale") = 1.0f);
+  m.def(
+      "hyperneat_decode_multiagent",
+      &mane::hyperneat_decode_multiagent,
+      nb::arg("cppn_batch"),
+      nb::arg("substrate"));
+  m.def(
+      "hyperneat_multiagent_forward",
+      &mane::hyperneat_multiagent_forward,
+      nb::arg("team_params"),
       nb::arg("x"),
       nb::arg("layer_sizes"),
       nb::arg("output_activation") = mane::NeatActivation::Identity);

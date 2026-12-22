@@ -1237,4 +1237,189 @@ inline mx::array fused_cppn_render_2d(
       mx::default_device())[0];
 }
 
+// ============================================================================
+// Single-dispatch fused Metal Multi-Agent Cooperative Pursuit Rollout:
+//   Each GPU thread simulates one full multi-agent episode (K predators vs 1
+//   evading prey in [-1, 1]^2) with per-agent 2-layer [6, H, 2] tanh MLPs
+//   decoded by Multiagent HyperNEAT. Zero intermediate memory writes!
+// ============================================================================
+inline mx::array fused_ma_pursuit_rollout_mlp2(
+    const mx::array& team_params,
+    const mx::array& init_agents,
+    const mx::array& init_prey,
+    int popsize,
+    int num_agents,
+    int num_episodes,
+    int hidden_dim,
+    int max_steps) {
+  if (num_agents <= 0 || num_agents > 32) {
+    throw std::invalid_argument("fused_ma_pursuit_rollout_mlp2 requires 1 <= num_agents <= 32");
+  }
+  static const auto kernel = mx::fast::metal_kernel(
+      "mane_fused_ma_pursuit_rollout_mlp2",
+      {"team_params", "init_agents", "init_prey", "meta"},
+      {"ep_returns"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]);
+        uint K = uint(meta[1]);
+        uint E = uint(meta[2]);
+        uint H = uint(meta[3]);
+        int max_steps = meta[4];
+        if (tid >= P * E) return;
+
+        uint p = tid / E;
+        uint stride = 9 * H + 2;  // [6, H, 2] MLP: 6*H + H + H*2 + 2
+        device const float* team_base = team_params + p * K * stride;
+
+        float px[32];
+        float py[32];
+        uint a_base = tid * K * 2;
+        for (uint k = 0; k < K; ++k) {
+          px[k] = init_agents[a_base + k * 2 + 0];
+          py[k] = init_agents[a_base + k * 2 + 1];
+        }
+        float prey_x = init_prey[tid * 2 + 0];
+        float prey_y = init_prey[tid * 2 + 1];
+
+        const float v_pred = 0.036f;
+        const float v_prey = 0.035f;
+        const float capture_r = 0.11f;
+
+        float min_dist_ever = 10.0f;
+        bool captured = false;
+        int capture_step = max_steps;
+
+        for (int t = 0; t < max_steps; ++t) {
+          float next_px[32];
+          float next_py[32];
+
+          // 1. Evaluate all K heterogeneous agent policies in registers
+          for (uint k = 0; k < K; ++k) {
+            float ax = px[k];
+            float ay = py[k];
+            float pdx = prey_x - ax;
+            float pdy = prey_y - ay;
+
+            // Nearest teammate relative vector
+            float adx = 0.0f;
+            float ady = 0.0f;
+            float best_a2 = 1e9f;
+            for (uint j = 0; j < K; ++j) {
+              if (j == k) continue;
+              float dx = px[j] - ax;
+              float dy = py[j] - ay;
+              float d2 = dx * dx + dy * dy;
+              if (d2 < best_a2) {
+                best_a2 = d2;
+                adx = dx;
+                ady = dy;
+              }
+            }
+
+            device const float* w1 = team_base + k * stride;
+            device const float* b1 = w1 + 6 * H;
+            device const float* w2 = b1 + H;
+            device const float* b2 = w2 + 2 * H;
+
+            float o0 = b2[0];
+            float o1 = b2[1];
+            for (uint h = 0; h < H; ++h) {
+              float pre = b1[h]
+                        + ax * w1[0 * H + h]
+                        + ay * w1[1 * H + h]
+                        + pdx * w1[2 * H + h]
+                        + pdy * w1[3 * H + h]
+                        + adx * w1[4 * H + h]
+                        + ady * w1[5 * H + h];
+              float act = metal::fast::tanh(pre);
+              o0 += act * w2[2 * h + 0];
+              o1 += act * w2[2 * h + 1];
+            }
+            float vx = metal::fast::tanh(o0);
+            float vy = metal::fast::tanh(o1);
+            float vn = metal::sqrt(vx * vx + vy * vy);
+            if (vn > 1.0f) {
+              vx /= vn;
+              vy /= vn;
+            }
+            next_px[k] = metal::clamp(ax + v_pred * vx, -0.98f, 0.98f);
+            next_py[k] = metal::clamp(ay + v_pred * vy, -0.98f, 0.98f);
+          }
+
+          // 2. Evading prey flees inverse-square weighted from all predators + wall repulsion
+          float fx = -0.8f * prey_x * prey_x * prey_x;
+          float fy = -0.8f * prey_y * prey_y * prey_y;
+          for (uint k = 0; k < K; ++k) {
+            float dx = prey_x - px[k];
+            float dy = prey_y - py[k];
+            float inv_d2 = 1.0f / (dx * dx + dy * dy + 0.04f);
+            fx += dx * inv_d2;
+            fy += dy * inv_d2;
+          }
+          float fn = metal::sqrt(fx * fx + fy * fy + 1e-8f);
+          prey_x = metal::clamp(prey_x + v_prey * (fx / fn), -0.96f, 0.96f);
+          prey_y = metal::clamp(prey_y + v_prey * (fy / fn), -0.96f, 0.96f);
+
+          // 3. Commit predator positions & check capture
+          float step_min_d = 10.0f;
+          for (uint k = 0; k < K; ++k) {
+            px[k] = next_px[k];
+            py[k] = next_py[k];
+            float dx = prey_x - px[k];
+            float dy = prey_y - py[k];
+            float d = metal::sqrt(dx * dx + dy * dy);
+            if (d < step_min_d) step_min_d = d;
+          }
+          if (step_min_d < min_dist_ever) min_dist_ever = step_min_d;
+          if (step_min_d < capture_r) {
+            captured = true;
+            capture_step = t + 1;
+            break;
+          }
+        }
+
+        // Compute final mean distance and angular encirclement spread around prey
+        float sum_d = 0.0f;
+        float sum_ux = 0.0f;
+        float sum_uy = 0.0f;
+        for (uint k = 0; k < K; ++k) {
+          float dx = px[k] - prey_x;
+          float dy = py[k] - prey_y;
+          float d = metal::sqrt(dx * dx + dy * dy + 1e-8f);
+          sum_d += d;
+          sum_ux += dx / d;
+          sum_uy += dy / d;
+        }
+        float mean_d = sum_d / float(K);
+        float mean_u = metal::sqrt(sum_ux * sum_ux + sum_uy * sum_uy) / float(K);
+        float encirclement = metal::clamp(1.0f - mean_u, 0.0f, 1.0f);
+
+        float ret = 0.0f;
+        if (captured) {
+          float speed_bonus = 1.0f - float(capture_step) / float(max_steps);
+          ret = 10.0f + 5.0f * speed_bonus + 2.0f * encirclement;
+        } else {
+          ret = 2.0f * metal::max(0.0f, 1.0f - min_dist_ever * 0.5f)
+              + 1.0f * metal::max(0.0f, 1.0f - mean_d * 0.5f)
+              + 1.5f * encirclement;
+        }
+        ep_returns[tid] = ret;
+      )");
+
+  int total = checked_total_threads(popsize, num_episodes, 1, "fused_ma_pursuit_rollout_mlp2");
+  auto meta = mx::array({popsize, num_agents, num_episodes, hidden_dim, max_steps}, mx::int32);
+  int tg = pick_threadgroup_x(total);
+  return kernel(
+      {team_params, init_agents, init_prey, meta},
+      {{popsize, num_episodes}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
 } // namespace mane::kernels

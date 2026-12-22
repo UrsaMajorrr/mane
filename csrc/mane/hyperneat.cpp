@@ -182,23 +182,9 @@ mx::array hyperneat_decode(
   return mx::where(bias_mask, b_expr, w_expr);
 }
 
-mx::array hyperneat_substrate_forward(
-    const mx::array& params,
-    const mx::array& x,
-    const std::vector<int>& layer_sizes,
-    NeatActivation output_activation) {
-  if (params.ndim() != 2) {
-    throw std::invalid_argument("hyperneat_substrate_forward: params must be 2D (popsize, num_params)");
-  }
-  auto xf = mx::astype(x, mx::float32);
-  if (xf.ndim() != 2 && xf.ndim() != 3) {
-    throw std::invalid_argument("hyperneat_substrate_forward: x must be 2D (B, in_dim) or 3D (P, B, in_dim)");
-  }
-  int popsize = params.shape(0);
-  mx::array x3 = (xf.ndim() == 2)
-                     ? mx::broadcast_to(mx::expand_dims(xf, 0), {popsize, xf.shape(0), xf.shape(1)})
-                     : xf;
-  auto logits = batched_mlp_forward(params, x3, layer_sizes);
+namespace {
+
+mx::array apply_substrate_activation(const mx::array& logits, NeatActivation output_activation) {
   switch (output_activation) {
     case NeatActivation::Identity:
       return logits;
@@ -225,9 +211,209 @@ mx::array hyperneat_substrate_forward(
           mx::array(1.0f, mx::float32),
           mx::array(-1.0f, mx::float32));
     case NeatActivation::Hat:
-      return mx::maximum(mx::array(0.0f, mx::float32), mx::array(1.0f, mx::float32) - mx::abs(logits));
+      return mx::maximum(
+          mx::array(0.0f, mx::float32), mx::array(1.0f, mx::float32) - mx::abs(logits));
   }
   return logits;
+}
+
+} // namespace
+
+mx::array hyperneat_substrate_forward(
+    const mx::array& params,
+    const mx::array& x,
+    const std::vector<int>& layer_sizes,
+    NeatActivation output_activation) {
+  if (params.ndim() != 2) {
+    throw std::invalid_argument("hyperneat_substrate_forward: params must be 2D (popsize, num_params)");
+  }
+  auto xf = mx::astype(x, mx::float32);
+  if (xf.ndim() != 2 && xf.ndim() != 3) {
+    throw std::invalid_argument("hyperneat_substrate_forward: x must be 2D (B, in_dim) or 3D (P, B, in_dim)");
+  }
+  int popsize = params.shape(0);
+  mx::array x3 = (xf.ndim() == 2)
+                     ? mx::broadcast_to(mx::expand_dims(xf, 0), {popsize, xf.shape(0), xf.shape(1)})
+                     : xf;
+  auto logits = batched_mlp_forward(params, x3, layer_sizes);
+  return apply_substrate_activation(logits, output_activation);
+}
+
+// ============================================================================
+// Multiagent HyperNEAT (D'Ambrosio & Stanley, 2008 / 2013)
+// ============================================================================
+
+MultiAgentSubstrate hyperneat_make_multiagent_substrate(
+    const std::vector<mx::array>& layer_coords,
+    const mx::array& agent_coords,
+    bool include_distance,
+    bool query_bias,
+    bool use_leo,
+    float weight_threshold,
+    float weight_scale,
+    float bias_scale) {
+  if (agent_coords.ndim() != 2 || agent_coords.shape(0) <= 0 || agent_coords.shape(1) < 0) {
+    throw std::invalid_argument(
+        "MultiAgentSubstrate: agent_coords must have shape (num_agents > 0, agent_coord_dim >= 0)");
+  }
+
+  // Build single-agent base substrate first (reusing all validation & layout alignment)
+  HyperNeatSubstrate base = hyperneat_make_substrate(
+      layer_coords,
+      include_distance,
+      query_bias,
+      use_leo,
+      weight_threshold,
+      weight_scale,
+      bias_scale);
+
+  int num_agents = agent_coords.shape(0);
+  int agent_dim = agent_coords.shape(1);
+  int base_q_dim = base.cppn_input_dim;
+  int full_q_dim = base_q_dim + agent_dim;
+  int params_per_agent = base.num_params;
+  int total_params = kernels::checked_total_threads(
+      num_agents, params_per_agent, 1, "hyperneat_make_multiagent_substrate");
+
+  auto ac_f32 = mx::contiguous(mx::astype(agent_coords, mx::float32));
+  auto base_q = mx::contiguous(base.queries);
+  auto base_ib = mx::contiguous(base.is_bias);
+  mx::eval({ac_f32, base_q, base_ib});
+
+  const float* base_q_p = base_q.data<float>();
+  const int32_t* base_ib_p = base_ib.data<int32_t>();
+  const float* ac_p = (agent_dim > 0) ? ac_f32.data<float>() : nullptr;
+
+  std::vector<float> h_queries(static_cast<size_t>(total_params) * static_cast<size_t>(full_q_dim), 0.0f);
+  std::vector<int32_t> h_is_bias(static_cast<size_t>(total_params), 0);
+
+  for (int k = 0; k < num_agents; ++k) {
+    const float* ak = (agent_dim > 0) ? (ac_p + static_cast<size_t>(k) * static_cast<size_t>(agent_dim)) : nullptr;
+    size_t agent_off = static_cast<size_t>(k) * static_cast<size_t>(params_per_agent);
+    for (int q = 0; q < params_per_agent; ++q) {
+      const float* src_q = base_q_p + static_cast<size_t>(q) * static_cast<size_t>(base_q_dim);
+      float* dst_q = h_queries.data() + (agent_off + static_cast<size_t>(q)) * static_cast<size_t>(full_q_dim);
+      for (int c = 0; c < base_q_dim; ++c) {
+        dst_q[c] = src_q[c];
+      }
+      for (int c = 0; c < agent_dim; ++c) {
+        dst_q[base_q_dim + c] = ak[c];
+      }
+      h_is_bias[agent_off + static_cast<size_t>(q)] = base_ib_p[q];
+    }
+  }
+
+  return MultiAgentSubstrate{
+      std::move(base.layer_sizes),
+      num_agents,
+      base.coord_dim,
+      agent_dim,
+      full_q_dim,
+      params_per_agent,
+      total_params,
+      include_distance,
+      query_bias,
+      use_leo,
+      weight_threshold,
+      weight_scale,
+      bias_scale,
+      ac_f32,
+      mx::array(h_queries.data(), {total_params, full_q_dim}, mx::float32),
+      mx::array(h_is_bias.data(), {total_params}, mx::int32)};
+}
+
+mx::array hyperneat_decode_multiagent(
+    const NeatBatch& cppn_batch,
+    const MultiAgentSubstrate& substrate) {
+  if (cppn_batch.popsize <= 0 || substrate.total_params <= 0) {
+    throw std::invalid_argument(
+        "hyperneat_decode_multiagent: popsize and substrate.total_params must be > 0");
+  }
+  if (cppn_batch.num_inputs != substrate.cppn_input_dim) {
+    throw std::invalid_argument(
+        "CPPN num_inputs (" + std::to_string(cppn_batch.num_inputs) +
+        ") does not match MultiAgentSubstrate cppn_input_dim (" +
+        std::to_string(substrate.cppn_input_dim) + ")");
+  }
+  int min_outputs = substrate.use_leo ? 2 : 1;
+  if (cppn_batch.num_outputs < min_outputs) {
+    throw std::invalid_argument(
+        "CPPN num_outputs must be >= " + std::to_string(min_outputs));
+  }
+
+  // Reuse single-dispatch fused Metal HyperNEAT decoder over all (P, K * params_per_agent) queries!
+  HyperNeatSubstrate flat_view{
+      substrate.layer_sizes,
+      substrate.coord_dim,
+      substrate.cppn_input_dim,
+      substrate.total_params,
+      substrate.include_distance,
+      substrate.query_bias,
+      substrate.use_leo,
+      substrate.weight_threshold,
+      substrate.weight_scale,
+      substrate.bias_scale,
+      substrate.queries,
+      substrate.is_bias};
+  auto flat_params = hyperneat_decode(cppn_batch, flat_view);  // (P, K * params_per_agent)
+  return mx::reshape(flat_params, {cppn_batch.popsize, substrate.num_agents, substrate.params_per_agent});
+}
+
+mx::array hyperneat_multiagent_forward(
+    const mx::array& team_params,
+    const mx::array& x,
+    const std::vector<int>& layer_sizes,
+    NeatActivation output_activation) {
+  if (team_params.ndim() != 3) {
+    throw std::invalid_argument(
+        "hyperneat_multiagent_forward: team_params must be 3D (popsize, num_agents, params_per_agent)");
+  }
+  if (layer_sizes.size() < 2) {
+    throw std::invalid_argument("hyperneat_multiagent_forward: layer_sizes must have at least 2 layers");
+  }
+  int P = team_params.shape(0);
+  int K = team_params.shape(1);
+  int D = team_params.shape(2);
+  int in_dim = layer_sizes.front();
+  int out_dim = layer_sizes.back();
+
+  auto xf = mx::astype(x, mx::float32);
+  auto flat_params = mx::reshape(mx::astype(team_params, mx::float32), {P * K, D});
+
+  if (xf.ndim() == 2) {
+    // Shared (K, in_dim) across all P teams
+    if (xf.shape(0) != K || xf.shape(1) != in_dim) {
+      throw std::invalid_argument(
+          "hyperneat_multiagent_forward: 2D x must have shape (num_agents, in_dim)");
+    }
+    auto x_bc = mx::broadcast_to(mx::expand_dims(xf, 0), {P, K, in_dim});
+    auto flat_x = mx::reshape(x_bc, {P * K, in_dim});
+    auto logits = batched_mlp_forward(flat_params, flat_x, layer_sizes);  // (P*K, out_dim)
+    return apply_substrate_activation(mx::reshape(logits, {P, K, out_dim}), output_activation);
+  }
+  if (xf.ndim() == 3) {
+    // (P, K, in_dim)
+    if (xf.shape(0) != P || xf.shape(1) != K || xf.shape(2) != in_dim) {
+      throw std::invalid_argument(
+          "hyperneat_multiagent_forward: 3D x must have shape (popsize, num_agents, in_dim)");
+    }
+    auto flat_x = mx::reshape(xf, {P * K, in_dim});
+    auto logits = batched_mlp_forward(flat_params, flat_x, layer_sizes);  // (P*K, out_dim)
+    return apply_substrate_activation(mx::reshape(logits, {P, K, out_dim}), output_activation);
+  }
+  if (xf.ndim() == 4) {
+    // (P, K, B, in_dim)
+    int B = xf.shape(2);
+    if (xf.shape(0) != P || xf.shape(1) != K || xf.shape(3) != in_dim) {
+      throw std::invalid_argument(
+          "hyperneat_multiagent_forward: 4D x must have shape (popsize, num_agents, batch, in_dim)");
+    }
+    auto flat_x = mx::reshape(xf, {P * K, B, in_dim});
+    auto logits = batched_mlp_forward(flat_params, flat_x, layer_sizes);  // (P*K, B, out_dim)
+    return apply_substrate_activation(mx::reshape(logits, {P, K, B, out_dim}), output_activation);
+  }
+  throw std::invalid_argument(
+      "hyperneat_multiagent_forward: x must have 2, 3, or 4 dimensions");
 }
 
 } // namespace mane

@@ -135,3 +135,25 @@ def test_empty_batch_and_validation_guards():
         mane.CPPN(channels=3, allowed_activations=())
     with pytest.raises(ValueError):
         mane.CartPole(max_steps=0)
+
+
+def test_neat_population_snapshot_is_not_aliased_after_tell():
+    """Saving a genome from neat.population before tell() must remain an independent copy."""
+    neat = mane.NEAT(
+        num_inputs=3,
+        num_outputs=1,
+        popsize=16,
+        add_node_rate=0.5,
+        add_conn_rate=0.5,
+        seed=42,
+    )
+    g0 = neat.population[0]
+    init_hidden = g0.num_hidden
+    init_conns = g0.num_enabled_connections
+    assert init_hidden == 0
+
+    for _ in range(15):
+        neat.tell(mx.arange(16, dtype=mx.float32))
+
+    assert g0.num_hidden == init_hidden
+    assert g0.num_enabled_connections == init_conns

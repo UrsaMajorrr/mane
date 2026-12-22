@@ -1402,6 +1402,500 @@ def animate_cppn_evolution(
         plt.close(fig)
 
 
+def animate_multiagent_hyperneat_evolution(
+    milestone_genomes: Sequence[_core.NeatGenome],
+    milestone_labels: Sequence[str],
+    cppn_config: _core.NeatConfig,
+    train_substrate: Any,
+    scaled_substrate: Any,
+    output_path: str | Path,
+    *,
+    eval_key: mx.array | None = None,
+    max_steps: int = 160,
+    step_stride: int = 3,
+    hold_stage_frames: int = 10,
+    hold_end_frames: int = 16,
+    title: str = "MANE — Multiagent HyperNEAT: 3D (x, y, z) Team Substrate & Zero-Shot Scaling",
+    fps: int = 14,
+    dpi: int = 96,
+) -> Path:
+    """Render a 2x2 multi-stage animation for Multiagent HyperNEAT:
+      Top-Left:     Single evolving Team CPPN (highlighting team-axis input z / ax,ay).
+      Top-Right:    3D stacked (x, y, z) multi-agent substrate showing decoded weights along z.
+      Bottom-Left:  Trained team (e.g. K=4) Cooperative Pursuit rollout in [-1, 1]^2.
+      Bottom-Right: Zero-shot scaled team (e.g. K=8) decoded from the EXACT same CPPN!
+    """
+    plt, animation, patches, np = _require_viz_deps()
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    if not milestone_genomes:
+        raise ValueError("milestone_genomes must not be empty")
+    if len(milestone_labels) != len(milestone_genomes):
+        raise ValueError(
+            f"milestone_labels length ({len(milestone_labels)}) must match "
+            f"milestone_genomes length ({len(milestone_genomes)})"
+        )
+
+    raw_train = train_substrate._raw if hasattr(train_substrate, "_raw") else train_substrate
+    raw_scaled = scaled_substrate._raw if hasattr(scaled_substrate, "_raw") else scaled_substrate
+
+    key = eval_key if eval_key is not None else mx.random.key(2026)
+
+    # Extract per-layer (x, y) neuron coordinates and agent z-slice heights for the 3D substrate panel
+    layer_sizes_tr = [int(n) for n in raw_train.layer_sizes]
+    k_tr = int(raw_train.num_agents)
+    k_sc = int(raw_scaled.num_agents)
+    p_tr = int(raw_train.total_params)
+    p_sc = int(raw_scaled.total_params)
+    ac_np = np.asarray(raw_train.agent_coords, dtype=np.float32)
+    if ac_np.ndim == 2 and ac_np.shape[1] >= 1:
+        # Use z directly for 1D z-stack; project evenly to [-1, 1] for 2D geometries
+        z_heights = (
+            ac_np[:, 0].copy()
+            if ac_np.shape[1] == 1
+            else np.linspace(-1.0, 1.0, k_tr, dtype=np.float32)
+        )
+    else:
+        z_heights = np.linspace(-1.0, 1.0, k_tr, dtype=np.float32)
+
+    layer_ys = (
+        np.array([0.0], dtype=np.float32)
+        if len(layer_sizes_tr) == 1
+        else np.linspace(-1.0, 1.0, len(layer_sizes_tr), dtype=np.float32)
+    )
+    layer_xs = [
+        (np.array([0.0], dtype=np.float32) if n == 1 else np.linspace(-1.0, 1.0, n, dtype=np.float32))
+        for n in layer_sizes_tr
+    ]
+
+    # Pre-decode and simulate every milestone on both train and zero-shot scaled substrates
+    stages = []
+    for g, lbl in zip(milestone_genomes, milestone_labels):
+        batch = _core.neat_compile_batch([g], cppn_config)
+        w_tr = _core.hyperneat_decode_multiagent(batch, raw_train)
+        w_sc = _core.hyperneat_decode_multiagent(batch, raw_scaled)
+        traj_tr = _core.multiagent_pursuit_record(w_tr, layer_sizes_tr, key, max_steps=max_steps)
+        traj_sc = _core.multiagent_pursuit_record(w_sc, [int(n) for n in raw_scaled.layer_sizes], key, max_steps=max_steps)
+        mx.eval(w_tr, w_sc, traj_tr.agent_positions, traj_tr.prey_positions, traj_sc.agent_positions, traj_sc.prey_positions)
+
+        w_tr_np = np.asarray(w_tr[0], dtype=np.float32)
+        role_std = float(np.mean(np.std(w_tr_np, axis=0))) if w_tr_np.shape[0] > 1 else 0.0
+
+        stages.append(
+            {
+                "genome": g,
+                "label": lbl,
+                "weights_tr": w_tr_np,  # (K_tr, params_per_agent)
+                "role_std": role_std,
+                "tr_agents": np.asarray(traj_tr.agent_positions, dtype=np.float32),
+                "tr_prey": np.asarray(traj_tr.prey_positions, dtype=np.float32),
+                "tr_captured": bool(traj_tr.captured),
+                "tr_cap_step": int(traj_tr.capture_step),
+                "tr_ret": float(traj_tr.total_return),
+                "sc_agents": np.asarray(traj_sc.agent_positions, dtype=np.float32),
+                "sc_prey": np.asarray(traj_sc.prey_positions, dtype=np.float32),
+                "sc_captured": bool(traj_sc.captured),
+                "sc_cap_step": int(traj_sc.capture_step),
+                "sc_ret": float(traj_sc.total_return),
+            }
+        )
+
+    # Track first milestone where each hidden node appeared so newly sprouted nodes glow gold
+    first_seen: dict[int, int] = {}
+    for s_idx, st in enumerate(stages):
+        for n in st["genome"].nodes:
+            if n.id not in first_seen:
+                first_seen[n.id] = s_idx
+
+    # Build per-frame schedule: (stage_idx, sim_step, global_frame_idx)
+    stride = max(1, step_stride)
+    schedule: list[tuple[int, int, int]] = []
+    gf = 0
+    for s_idx, st in enumerate(stages):
+        max_len = max(len(st["tr_prey"]), len(st["sc_prey"]))
+        steps = list(range(0, max_len, stride))
+        if steps[-1] != max_len - 1:
+            steps.append(max_len - 1)
+        for step in steps:
+            schedule.append((s_idx, step, gf))
+            gf += 1
+        hold = hold_end_frames if s_idx == len(stages) - 1 else hold_stage_frames
+        for _ in range(max(0, hold)):
+            schedule.append((s_idx, max_len - 1, gf))
+            gf += 1
+    total_frames = max(1, gf)
+
+    # Build informative CPPN input labels distinguishing neuron coords vs team z coordinate
+    cd = int(raw_train.coord_dim)
+    inc_d = bool(raw_train.include_distance)
+    ad = int(raw_train.agent_coord_dim)
+    input_labels: list[str] = []
+    if cd == 2:
+        input_labels.extend(["x1", "y1", "x2", "y2"])
+    elif cd == 3:
+        input_labels.extend(["x1", "y1", "z1", "x2", "y2", "z2"])
+    else:
+        input_labels.extend([f"s{i}" for i in range(cd)] + [f"t{i}" for i in range(cd)])
+    if inc_d:
+        input_labels.append("d")
+    team_input_start = len(input_labels)
+    if ad == 1:
+        input_labels.append("z")
+        team_legend_lbl = "z (team axis)"
+    elif ad == 2:
+        input_labels.extend(["zx", "zy"])
+        team_legend_lbl = "zx, zy (team geometry)"
+    else:
+        input_labels.extend([f"z{i}" for i in range(ad)])
+        team_legend_lbl = "z_i (team coords)"
+
+    output_labels = ("w", "LEO") if bool(raw_train.use_leo) else ("w",)
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    amber = "#fb923c"
+
+    agent_palette = [
+        "#38bdf8",  # sky cyan
+        "#fb7185",  # coral rose
+        "#34d399",  # emerald
+        "#c084fc",  # violet
+        "#fbbf24",  # amber
+        "#2dd4bf",  # teal
+        "#f472b6",  # pink
+        "#60a5fa",  # blue
+        "#a3e635",  # lime
+        "#fb923c",  # orange
+        "#818cf8",  # indigo
+        "#e879f9",  # fuchsia
+    ]
+
+    fig = plt.figure(figsize=(13.6, 8.6), facecolor=bg)
+    gs = fig.add_gridspec(2, 2, left=0.04, right=0.97, top=0.87, bottom=0.05, wspace=0.14, hspace=0.22)
+    ax_net = fig.add_subplot(gs[0, 0])
+    ax_3d = fig.add_subplot(gs[0, 1], projection="3d")
+    ax_tr = fig.add_subplot(gs[1, 0])
+    ax_sc = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(title, color=fg, fontsize=13.8, fontweight="bold", y=0.968)
+    subtitle_obj = fig.text(0.5, 0.922, "", color=gold, fontsize=10.2, fontweight="bold", ha="center")
+
+    def _draw_3d_z_stack(weights_k: Any, role_std: float, frame_frac: float):
+        ax_3d.clear()
+        ax_3d.set_facecolor(panel_bg)
+        for axis in (ax_3d.xaxis, ax_3d.yaxis, ax_3d.zaxis):
+            axis.pane.set_facecolor((0.067, 0.094, 0.153, 0.85))
+            axis.pane.set_edgecolor("#1e293b")
+            axis._axinfo["grid"]["color"] = (0.18, 0.24, 0.35, 0.45)
+
+        w_scale = max(0.5, float(np.max(np.abs(weights_k))))
+        # Draw each agent slice k at height z = z_heights[k]
+        for k in range(k_tr):
+            zk = float(z_heights[k])
+            col = agent_palette[k % len(agent_palette)]
+            # Translucent horizontal (x, y) sheet at z = zk
+            sheet = [[(-1.08, -1.08, zk), (1.08, -1.08, zk), (1.08, 1.08, zk), (-1.08, 1.08, zk)]]
+            poly = Poly3DCollection(sheet, facecolors=col, edgecolors=col, linewidths=1.1, alpha=0.09)
+            ax_3d.add_collection3d(poly)
+
+            # Unpack weights for agent k and draw top expressed synapses inside its z-slice
+            vec = weights_k[k]
+            offset = 0
+            for l_idx in range(len(layer_sizes_tr) - 1):
+                n_in_l = layer_sizes_tr[l_idx]
+                n_out_l = layer_sizes_tr[l_idx + 1]
+                w_mat = vec[offset : offset + n_in_l * n_out_l].reshape(n_in_l, n_out_l)
+                offset += n_in_l * n_out_l + n_out_l  # skip bias slot
+
+                y0, y1 = float(layer_ys[l_idx]), float(layer_ys[l_idx + 1])
+                xs0, xs1 = layer_xs[l_idx], layer_xs[l_idx + 1]
+                thresh = 0.22 * w_scale
+                for i in range(n_in_l):
+                    for j in range(n_out_l):
+                        wv = float(w_mat[i, j])
+                        if abs(wv) < thresh:
+                            continue
+                        ec = emerald if wv >= 0.0 else coral
+                        mag = min(1.0, abs(wv) / w_scale)
+                        ax_3d.plot(
+                            [float(xs0[i]), float(xs1[j])],
+                            [y0, y1],
+                            [zk, zk],
+                            color=ec,
+                            lw=0.6 + 1.5 * mag,
+                            alpha=0.25 + 0.55 * mag,
+                        )
+
+            # Draw neuron dots on the slice
+            for l_idx, (yl, xsl) in enumerate(zip(layer_ys, layer_xs)):
+                n_col = col if l_idx == len(layer_sizes_tr) - 1 else "#e2e8f0"
+                ax_3d.scatter(
+                    xsl,
+                    np.full_like(xsl, float(yl)),
+                    np.full_like(xsl, zk),
+                    s=18 if l_idx == 1 else 26,
+                    color=n_col,
+                    edgecolors="#0b1120",
+                    linewidths=0.4,
+                    depthshade=False,
+                )
+
+            # Label each z-slice along the left amber z-axis spine (never collides with right z-axis label)
+            ax_3d.text(
+                -1.26,
+                -1.08,
+                zk,
+                f"A{k} ({zk:+.2f})",
+                color=col,
+                fontsize=7.8,
+                fontweight="bold",
+                ha="right",
+                va="center",
+            )
+
+        # Draw vertical amber z-axis spine showing continuous team-geometry axis
+        ax_3d.plot([-1.12, -1.12], [-1.12, -1.12], [-1.15, 1.15], color=amber, lw=2.0, alpha=0.85)
+        ax_3d.set_xlim(-1.32, 1.16)
+        ax_3d.set_ylim(-1.18, 1.18)
+        ax_3d.set_zlim(-1.2, 1.2)
+        ax_3d.set_xticks([-1, 0, 1])
+        ax_3d.set_yticks([-1, 0, 1])
+        ax_3d.set_zticks([-1, 0, 1])
+        ax_3d.tick_params(colors=muted, labelsize=7.2, pad=1)
+        ax_3d.set_xlabel("x (neuron)", color=muted, fontsize=8.0, labelpad=2)
+        ax_3d.set_ylabel("y (layer)", color=muted, fontsize=8.0, labelpad=2)
+        ax_3d.set_zlabel("z (team axis)", color=amber, fontsize=8.5, fontweight="bold", labelpad=3)
+        azim = -58.0 + 14.0 * float(np.sin(2.0 * np.pi * frame_frac))
+        ax_3d.view_init(elev=22.0, azim=azim)
+        ax_3d.set_title(
+            f"3D (x, y, z) Multi-Agent Substrate  |  {k_tr} z-slices  (role σ={role_std:.2f})",
+            color=fg,
+            fontsize=9.8,
+            fontweight="bold",
+            pad=4,
+        )
+
+    def _draw_arena(ax, agents_seq, prey_seq, captured, cap_step, ret, step_idx, arena_title, k_count):
+        ax.clear()
+        ax.set_facecolor(panel_bg)
+        ax.set_xlim(-1.08, 1.08)
+        ax.set_ylim(-1.08, 1.08)
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+        last_t = len(prey_seq) - 1
+        t = min(step_idx, last_t)
+        is_cap_now = captured and (t >= last_t)
+        is_esc_now = (not captured) and (t >= last_t)
+
+        border_col = emerald if is_cap_now else (coral if is_esc_now else "#334155")
+        border_lw = 2.0 if is_cap_now else 1.0
+        for spine in ax.spines.values():
+            spine.set_color(border_col)
+            spine.set_linewidth(border_lw)
+
+        ax.axhline(0.0, color="#1e293b", lw=0.75, zorder=1)
+        ax.axvline(0.0, color="#1e293b", lw=0.75, zorder=1)
+        ax.add_patch(
+            patches.Circle((0.0, 0.0), 0.68, fill=False, edgecolor="#1e293b", lw=0.8, ls="--", zorder=1)
+        )
+        ax.add_patch(
+            patches.Rectangle((-0.98, -0.98), 1.96, 1.96, fill=False, edgecolor="#334155", lw=0.9, zorder=1)
+        )
+
+        trail_start = max(0, t - 36)
+        px_tr = prey_seq[trail_start : t + 1, 0]
+        py_tr = prey_seq[trail_start : t + 1, 1]
+        if len(px_tr) > 1:
+            ax.plot(px_tr, py_tr, color=gold, lw=1.6, ls=":", alpha=0.55, zorder=3)
+        prey_x, prey_y = float(prey_seq[t, 0]), float(prey_seq[t, 1])
+
+        ax.add_patch(
+            patches.Circle(
+                (prey_x, prey_y),
+                0.11,
+                facecolor=emerald if is_cap_now else gold,
+                edgecolor=emerald if is_cap_now else gold,
+                alpha=0.22 if is_cap_now else 0.10,
+                lw=1.2 if is_cap_now else 0.7,
+                zorder=2,
+            )
+        )
+
+        if k_count >= 3:
+            pts = agents_seq[t]
+            ring_x = np.append(pts[:, 0], pts[0, 0])
+            ring_y = np.append(pts[:, 1], pts[0, 1])
+            ax.plot(ring_x, ring_y, color="#94a3b8", lw=0.8, ls="--", alpha=0.25, zorder=2)
+
+        for k in range(k_count):
+            col = agent_palette[k % len(agent_palette)]
+            ax_tr_pts = agents_seq[trail_start : t + 1, k, 0]
+            ay_tr_pts = agents_seq[trail_start : t + 1, k, 1]
+            if len(ax_tr_pts) > 1:
+                ax.plot(ax_tr_pts, ay_tr_pts, color=col, lw=1.8, alpha=0.65, zorder=4)
+            cx, cy = float(agents_seq[t, k, 0]), float(agents_seq[t, k, 1])
+            ax.scatter([cx], [cy], s=95 if k_count <= 6 else 74, color=col, edgecolors="#0b1120", lw=1.0, zorder=6)
+
+        ax.scatter(
+            [prey_x],
+            [prey_y],
+            marker="*",
+            s=235,
+            color=emerald if is_cap_now else "#fef08a",
+            edgecolors="#0b1120",
+            lw=0.9,
+            zorder=7,
+        )
+
+        if is_cap_now:
+            status_txt = f"CAPTURED @ step {cap_step}  |  ret {ret:.1f}"
+            status_col = emerald
+        elif is_esc_now:
+            status_txt = f"ESCAPED ({last_t} steps)  |  ret {ret:.1f}"
+            status_col = coral
+        else:
+            status_txt = f"step {t:3d}/{max_steps}  |  PURSUING"
+            status_col = fg
+
+        ax.text(
+            0.03,
+            0.96,
+            status_txt,
+            transform=ax.transAxes,
+            va="top",
+            ha="left",
+            color=status_col,
+            fontsize=8.5,
+            fontweight="bold" if is_cap_now else "normal",
+            family="monospace",
+            bbox={"facecolor": bg, "edgecolor": border_col, "alpha": 0.88, "pad": 3.5},
+            zorder=10,
+        )
+        ax.set_title(arena_title, color=emerald if is_cap_now else fg, fontsize=10.0, fontweight="bold", pad=6)
+
+    def _draw_frame(frame_spec: tuple[int, int, int]):
+        s_idx, sim_step, g_frame = frame_spec
+        st = stages[s_idx]
+        g = st["genome"]
+
+        subtitle_obj.set_text(
+            f"Stage {s_idx + 1}/{len(stages)}: {st['label']}   •   "
+            f"Single CPPN → {k_tr} z-slices ({p_tr:,} w) & Zero-Shot {k_sc} z-slices ({p_sc:,} w)"
+        )
+
+        # --- Top-Left: Single Team CPPN ---
+        ax_net.clear()
+        ax_net.set_facecolor(panel_bg)
+        ax_net.set_xlim(-0.14, 1.14)
+        ax_net.set_ylim(-0.08, 1.06)
+        ax_net.axis("off")
+        ax_net.set_title(
+            f"Team CPPN (H={g.num_hidden}, E={g.num_enabled_connections})",
+            color=fg,
+            fontsize=9.8,
+            fontweight="bold",
+            pad=4,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_net.plot([x0, x1], [y0, y1], color="#475569", lw=0.7, ls=":", alpha=0.32, zorder=1)
+                continue
+            col = emerald if c.weight >= 0.0 else coral
+            lw = 0.85 + min(3.0, abs(c.weight) * 0.55)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.20)
+            ax_net.plot([x0, x1], [y0, y1], color=col, lw=lw, alpha=alpha, zorder=2)
+
+        in_idx = 0
+        out_idx = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            is_new = n.type == _core.NeatNodeType.Hidden and (first_seen.get(n.id, 0) == s_idx and s_idx > 0)
+            if n.type == _core.NeatNodeType.Input:
+                lbl = input_labels[in_idx] if in_idx < len(input_labels) else f"I{in_idx}"
+                col = amber if in_idx >= team_input_start else cyan
+                in_idx += 1
+            elif n.type == _core.NeatNodeType.Output:
+                col = gold
+                lbl = output_labels[out_idx] if out_idx < len(output_labels) else f"O{out_idx}"
+                out_idx += 1
+            else:
+                lbl, col = _ACT_SHORT.get(n.activation, ("h", "#a78bfa"))
+            if is_new:
+                ax_net.scatter([x], [y], s=580, color=gold, alpha=0.35, zorder=3)
+            ax_net.scatter(
+                [x],
+                [y],
+                s=320,
+                color=col,
+                edgecolors=gold if is_new else "#0b1120",
+                linewidths=2.0 if is_new else 1.2,
+                zorder=4,
+            )
+            ax_net.text(x, y, lbl, color="#0b1120", fontsize=7.4, fontweight="bold", ha="center", va="center", zorder=5)
+
+        ax_net.text(
+            0.5,
+            0.0,
+            f"blue: neuron coords (x, y, d)   •   orange: {team_legend_lbl}",
+            transform=ax_net.transAxes,
+            ha="center",
+            va="bottom",
+            color=muted,
+            fontsize=7.8,
+        )
+
+        # --- Top-Right: Live 3D Stacked (x, y, z) Multi-Agent Substrate ---
+        _draw_3d_z_stack(st["weights_tr"], st["role_std"], g_frame / float(total_frames))
+
+        # --- Bottom-Left: Trained Team Rollout ---
+        _draw_arena(
+            ax_tr,
+            st["tr_agents"],
+            st["tr_prey"],
+            st["tr_captured"],
+            st["tr_cap_step"],
+            st["tr_ret"],
+            sim_step,
+            f"Trained Team (K={k_tr} z-slices, {p_tr:,} weights)",
+            k_tr,
+        )
+
+        # --- Bottom-Right: Zero-Shot Scaled Team Rollout ---
+        _draw_arena(
+            ax_sc,
+            st["sc_agents"],
+            st["sc_prey"],
+            st["sc_captured"],
+            st["sc_cap_step"],
+            st["sc_ret"],
+            sim_step,
+            f"Zero-Shot Scaled Team (K={k_sc} z-slices, {p_sc:,} weights)",
+            k_sc,
+        )
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=schedule, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -1410,6 +1904,7 @@ __all__ = [
     "animate_cartpole_evolution",
     "animate_cppn_evolution",
     "animate_hyperneat_evolution",
+    "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
     "record_2d_optimization",
