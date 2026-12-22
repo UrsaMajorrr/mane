@@ -6,6 +6,7 @@
 
 #include "mane/benchmarks.hpp"
 #include "mane/cppn.hpp"
+#include "mane/es_hyperneat.hpp"
 #include "mane/hyperneat.hpp"
 #include "mane/neat.hpp"
 #include "mane/strategies.hpp"
@@ -613,6 +614,75 @@ NB_MODULE(_core, m) {
       nb::arg("x"),
       nb::arg("layer_sizes"),
       nb::arg("output_activation") = mane::NeatActivation::Identity);
+
+  // --------------------------------------------------------------------------
+  // ES-HyperNEAT (Evolvable Substrate HyperNEAT, Risi & Stanley 2010 / 2012)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::ESHyperNeatConfig>(m, "ESHyperNeatConfig")
+      .def(nb::init<>())
+      .def_rw("initial_depth", &mane::ESHyperNeatConfig::initial_depth)
+      .def_rw("max_depth", &mane::ESHyperNeatConfig::max_depth)
+      .def_rw("division_threshold", &mane::ESHyperNeatConfig::division_threshold)
+      .def_rw("variance_threshold", &mane::ESHyperNeatConfig::variance_threshold)
+      .def_rw("band_threshold", &mane::ESHyperNeatConfig::band_threshold)
+      .def_rw("iteration_level", &mane::ESHyperNeatConfig::iteration_level)
+      .def_rw("max_hidden_nodes", &mane::ESHyperNeatConfig::max_hidden_nodes)
+      .def_rw("max_conns", &mane::ESHyperNeatConfig::max_conns)
+      .def_rw("include_distance", &mane::ESHyperNeatConfig::include_distance)
+      .def_rw("query_bias", &mane::ESHyperNeatConfig::query_bias)
+      .def_rw("allow_direct_connections", &mane::ESHyperNeatConfig::allow_direct_connections)
+      .def_rw("weight_threshold", &mane::ESHyperNeatConfig::weight_threshold)
+      .def_rw("weight_scale", &mane::ESHyperNeatConfig::weight_scale)
+      .def_rw("bias_scale", &mane::ESHyperNeatConfig::bias_scale)
+      .def_rw("hidden_activation", &mane::ESHyperNeatConfig::hidden_activation)
+      .def_rw("output_activation", &mane::ESHyperNeatConfig::output_activation);
+
+  nb::class_<mane::ESQuadRect>(m, "ESQuadRect")
+      .def_ro("cx", &mane::ESQuadRect::cx)
+      .def_ro("cy", &mane::ESQuadRect::cy)
+      .def_ro("half_width", &mane::ESQuadRect::half_width)
+      .def_ro("value", &mane::ESQuadRect::value)
+      .def_ro("depth", &mane::ESQuadRect::depth);
+
+  nb::class_<mane::ESSubstratePhenotype>(m, "ESSubstratePhenotype")
+      .def_prop_ro(
+          "genome",
+          [](const mane::ESSubstratePhenotype& p) { return p.genome; },
+          nb::rv_policy::copy)
+      .def_ro("input_coords", &mane::ESSubstratePhenotype::input_coords)
+      .def_ro("hidden_coords", &mane::ESSubstratePhenotype::hidden_coords)
+      .def_ro("output_coords", &mane::ESSubstratePhenotype::output_coords)
+      .def_ro("quad_rects", &mane::ESSubstratePhenotype::quad_rects)
+      .def_prop_ro("num_hidden", &mane::ESSubstratePhenotype::num_hidden)
+      .def_prop_ro("num_connections", &mane::ESSubstratePhenotype::num_connections);
+
+  m.def(
+      "es_hyperneat_develop_genome",
+      &mane::es_hyperneat_develop_genome,
+      nb::arg("cppn"),
+      nb::arg("input_coords"),
+      nb::arg("output_coords"),
+      nb::arg("config"),
+      nb::arg("record_quadtree") = false);
+  m.def(
+      "es_hyperneat_develop_batch",
+      &mane::es_hyperneat_develop_batch,
+      nb::arg("cppns"),
+      nb::arg("input_coords"),
+      nb::arg("output_coords"),
+      nb::arg("config"));
+  m.def(
+      "es_hyperneat_develop_state",
+      [](const mane::NeatState& state,
+         const mx::array& input_coords,
+         const mx::array& output_coords,
+         const mane::ESHyperNeatConfig& config) {
+        return mane::es_hyperneat_develop_batch(state.population, input_coords, output_coords, config);
+      },
+      nb::arg("state"),
+      nb::arg("input_coords"),
+      nb::arg("output_coords"),
+      nb::arg("config"));
 
   // --------------------------------------------------------------------------
   // Standalone CPPN (2D Pattern Rendering & Spatial Coordinate Grids)

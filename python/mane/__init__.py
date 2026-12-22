@@ -3,6 +3,7 @@
 from mane import benchmarks, functional, viz
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
 from mane.cppn import CPPN
+from mane.es_hyperneat import ESHyperNEAT
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.neat import NEAT
 from mane.policy import Policy
@@ -15,6 +16,7 @@ __all__ = [
     "CartPole",
     "CMAES",
     "CPPN",
+    "ESHyperNEAT",
     "HyperNEAT",
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",

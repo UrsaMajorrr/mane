@@ -1896,6 +1896,271 @@ def animate_multiagent_hyperneat_evolution(
         plt.close(fig)
 
 
+def animate_es_hyperneat_evolution(
+    cppn_genomes: Sequence[_core.NeatGenome],
+    accuracies: Sequence[float],
+    input_coords: mx.array,
+    output_coords: mx.array,
+    es_config: _core.ESHyperNeatConfig,
+    x_data: mx.array,
+    y_data: mx.array,
+    output_path: str | Path,
+    *,
+    gen_numbers: Sequence[int] | None = None,
+    xlim: tuple[float, float] = (-1.25, 1.25),
+    ylim: tuple[float, float] = (-1.25, 1.25),
+    title: str = "MANE — ES-HyperNEAT: Adaptive Quadtree Hidden-Neuron Discovery",
+    fps: int = 10,
+    dpi: int = 98,
+    grid_resolution: int = 72,
+    hold_end_frames: int = 14,
+) -> Path:
+    """Render a 3-panel ES-HyperNEAT evolution animation:
+      1) Evolving compact CPPN with geometric basis-function badges.
+      2) Adaptive quadtree subdivision & automatically discovered hidden neurons in [-1, 1]^2.
+      3) Live 2D decision boundary evaluated on Metal GPU.
+    """
+    plt, animation, patches, np = _require_viz_deps()
+
+    if not cppn_genomes:
+        raise ValueError("cppn_genomes must not be empty")
+    if len(accuracies) != len(cppn_genomes):
+        raise ValueError(
+            f"accuracies length ({len(accuracies)}) must match cppn_genomes length ({len(cppn_genomes)})"
+        )
+    if gen_numbers is not None and len(gen_numbers) != len(cppn_genomes):
+        raise ValueError(
+            f"gen_numbers length ({len(gen_numbers)}) must match cppn_genomes length ({len(cppn_genomes)})"
+        )
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e5e7eb"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    violet = "#a78bfa"
+
+    in_c = mx.array(input_coords, dtype=mx.float32)
+    out_c = mx.array(output_coords, dtype=mx.float32)
+
+    # Develop every milestone CPPN (recording adaptive quadtree rects & discovered hidden coords)
+    phenos = [
+        _core.es_hyperneat_develop_genome(g, in_c, out_c, es_config, record_quadtree=True)
+        for g in cppn_genomes
+    ]
+
+    # Pre-evaluate ALL developed variable-topology substrates across the 2D grid in ONE Metal dispatch!
+    xs = np.linspace(xlim[0], xlim[1], grid_resolution, dtype=np.float32)
+    ys = np.linspace(ylim[0], ylim[1], grid_resolution, dtype=np.float32)
+    xx, yy = np.meshgrid(xs, ys)
+    grid_mx = mx.array(np.stack([xx.ravel(), yy.ravel()], axis=-1))
+
+    batch = _core.es_hyperneat_develop_batch(list(cppn_genomes), in_c, out_c, es_config)
+    preds_all = _core.neat_forward(batch, grid_mx)  # (G, R*R, 1)
+    mx.eval(preds_all, x_data, y_data)
+    preds_np = np.asarray(preds_all[:, :, 0], dtype=np.float32).reshape(
+        len(cppn_genomes), grid_resolution, grid_resolution
+    )
+    x_np = np.asarray(x_data, dtype=np.float32)
+    y_np = np.asarray(y_data, dtype=np.float32).reshape(-1)
+    acc_arr = np.asarray(accuracies, dtype=np.float32)
+
+    total = len(cppn_genomes)
+    gen_labels = list(gen_numbers) if gen_numbers is not None else list(range(1, total + 1))
+    max_gen_lbl = gen_labels[-1]
+    frame_indices = list(range(total)) + [total - 1] * max(0, hold_end_frames)
+
+    first_seen: dict[int, int] = {}
+    for g_idx, g in enumerate(cppn_genomes):
+        for n in g.nodes:
+            if n.id not in first_seen:
+                first_seen[n.id] = g_idx
+
+    input_labels = ("x1", "y1", "x2", "y2", "d") if es_config.include_distance else ("x1", "y1", "x2", "y2")
+    output_labels = ("w",)
+
+    fig, (ax_cppn, ax_qt, ax_dec) = plt.subplots(
+        1, 3, figsize=(15.4, 5.2), gridspec_kw={"width_ratios": [1.15, 1.08, 1.05]}, facecolor=bg
+    )
+    fig.subplots_adjust(left=0.025, right=0.975, top=0.83, bottom=0.10, wspace=0.18)
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.955)
+
+    cmap_qt = plt.get_cmap("coolwarm")
+
+    def _draw_frame(idx: int):
+        g = cppn_genomes[idx]
+        ph = phenos[idx]
+
+        # --- Panel 1: Evolving CPPN ---
+        ax_cppn.clear()
+        ax_cppn.set_facecolor(panel_bg)
+        ax_cppn.set_xlim(-0.14, 1.14)
+        ax_cppn.set_ylim(-0.06, 1.06)
+        ax_cppn.axis("off")
+        ax_cppn.set_title(
+            f"CPPN — Gen {gen_labels[idx]}/{max_gen_lbl}  (H={g.num_hidden}, E={g.num_enabled_connections})",
+            color=fg,
+            fontsize=10.0,
+            fontweight="bold",
+            pad=8,
+        )
+
+        pos = _neat_node_positions(g)
+        for c in g.connections:
+            if c.in_node not in pos or c.out_node not in pos:
+                continue
+            x0, y0 = pos[c.in_node]
+            x1, y1 = pos[c.out_node]
+            if not c.enabled:
+                ax_cppn.plot([x0, x1], [y0, y1], color="#475569", lw=0.7, ls=":", alpha=0.35, zorder=1)
+                continue
+            col = emerald if c.weight >= 0.0 else coral
+            lw = 0.85 + min(3.2, abs(c.weight) * 0.55)
+            alpha = min(0.95, 0.35 + abs(c.weight) * 0.18)
+            ax_cppn.plot([x0, x1], [y0, y1], color=col, lw=lw, alpha=alpha, zorder=2)
+
+        in_i = 0
+        out_i = 0
+        for n in sorted(g.nodes, key=lambda nd: nd.id):
+            if n.id not in pos:
+                continue
+            x, y = pos[n.id]
+            is_new = n.type == _core.NeatNodeType.Hidden and (idx - first_seen.get(n.id, 0) <= 2)
+            if n.type == _core.NeatNodeType.Input:
+                col = cyan
+                lbl = input_labels[in_i] if in_i < len(input_labels) else f"I{in_i}"
+                in_i += 1
+            elif n.type == _core.NeatNodeType.Output:
+                col = gold
+                lbl = output_labels[out_i] if out_i < len(output_labels) else f"O{out_i}"
+                out_i += 1
+            else:
+                lbl, col = _ACT_SHORT.get(n.activation, ("h", violet))
+            if is_new:
+                ax_cppn.scatter([x], [y], s=580, color=gold, alpha=0.35, zorder=3)
+            ax_cppn.scatter(
+                [x],
+                [y],
+                s=320,
+                color=col,
+                edgecolors=gold if is_new else "#0b1120",
+                linewidths=2.0 if is_new else 1.3,
+                zorder=4,
+            )
+            ax_cppn.text(x, y, lbl, color="#0b1120", fontsize=7.2, fontweight="bold", ha="center", va="center", zorder=5)
+
+        # --- Panel 2: Adaptive Quadtree & Discovered Hidden Substrate ---
+        ax_qt.clear()
+        ax_qt.set_facecolor(panel_bg)
+        ax_qt.set_xlim(-1.12, 1.12)
+        ax_qt.set_ylim(-1.15, 1.15)
+        ax_qt.set_aspect("equal", adjustable="box")
+        ax_qt.set_xticks([-1, 0, 1])
+        ax_qt.set_yticks([-1, 0, 1])
+        ax_qt.tick_params(colors=muted, labelsize=8)
+        for spine in ax_qt.spines.values():
+            spine.set_color("#334155")
+
+        # Draw adaptive quadtree leaf rectangles shaded by CPPN weight field
+        for r in ph.quad_rects:
+            norm_v = 0.5 + 0.5 * float(np.clip(r.value, -1.0, 1.0))
+            fc = cmap_qt(norm_v)
+            rect = patches.Rectangle(
+                (r.cx - r.half_width, r.cy - r.half_width),
+                2.0 * r.half_width,
+                2.0 * r.half_width,
+                facecolor=(fc[0], fc[1], fc[2], 0.22),
+                edgecolor="#475569",
+                linewidth=0.75 if r.depth <= 2 else 0.95,
+                zorder=1,
+            )
+            ax_qt.add_patch(rect)
+
+        # Map phenotype node ID -> (x, y) coordinate
+        n_in = len(ph.input_coords)
+        n_out = len(ph.output_coords)
+        node_xy: dict[int, tuple[float, float]] = {}
+        for i, pt in enumerate(ph.input_coords):
+            node_xy[i] = (float(pt[0]), float(pt[1]))
+        for o, pt in enumerate(ph.output_coords):
+            node_xy[n_in + o] = (float(pt[0]), float(pt[1]))
+        for h, pt in enumerate(ph.hidden_coords):
+            node_xy[n_in + n_out + h] = (float(pt[0]), float(pt[1]))
+
+        # Draw discovered substrate connections
+        for c in ph.genome.connections:
+            if not c.enabled or c.in_node not in node_xy or c.out_node not in node_xy:
+                continue
+            x0, y0 = node_xy[c.in_node]
+            x1, y1 = node_xy[c.out_node]
+            col = emerald if c.weight >= 0.0 else coral
+            lw = 0.65 + min(2.2, abs(c.weight) * 0.45)
+            alpha = min(0.88, 0.28 + abs(c.weight) * 0.16)
+            ax_qt.plot([x0, x1], [y0, y1], color=col, lw=lw, alpha=alpha, zorder=2)
+
+        # Draw input, discovered hidden, and output neurons in substrate coordinates
+        if ph.hidden_coords:
+            hx = [float(p[0]) for p in ph.hidden_coords]
+            hy = [float(p[1]) for p in ph.hidden_coords]
+            ax_qt.scatter(hx, hy, s=165, color=violet, alpha=0.28, zorder=3)
+            ax_qt.scatter(hx, hy, s=72, color=violet, edgecolors="#f8fafc", linewidths=0.9, zorder=4)
+
+        ix = [float(p[0]) for p in ph.input_coords]
+        iy = [float(p[1]) for p in ph.input_coords]
+        ax_qt.scatter(ix, iy, s=170, color=cyan, edgecolors="#0b1120", linewidths=1.2, zorder=5)
+        for i, (px, py) in enumerate(zip(ix, iy)):
+            ax_qt.text(px, py, f"x{i + 1}", color="#0b1120", fontsize=6.8, fontweight="bold", ha="center", va="center", zorder=6)
+
+        ox = [float(p[0]) for p in ph.output_coords]
+        oy = [float(p[1]) for p in ph.output_coords]
+        ax_qt.scatter(ox, oy, s=190, color=gold, edgecolors="#0b1120", linewidths=1.2, zorder=5)
+        for o, (px, py) in enumerate(zip(ox, oy)):
+            ax_qt.text(px, py, "out" if n_out == 1 else f"o{o + 1}", color="#0b1120", fontsize=6.5, fontweight="bold", ha="center", va="center", zorder=6)
+
+        ax_qt.set_title(
+            f"Quadtree Substrate (H={ph.num_hidden}, E={ph.num_connections}, quads={len(ph.quad_rects)})",
+            color=fg,
+            fontsize=9.6,
+            fontweight="bold",
+            pad=8,
+        )
+
+        # --- Panel 3: Live 2D Decision Surface ---
+        ax_dec.clear()
+        ax_dec.set_facecolor(panel_bg)
+        surf = preds_np[idx]
+        ax_dec.contourf(xx, yy, surf, levels=np.linspace(0.0, 1.0, 21), cmap="coolwarm", alpha=0.84, extend="both")
+        ax_dec.contour(xx, yy, surf, levels=[0.5], colors=["#ffffff"], linewidths=1.8, alpha=0.92)
+
+        cls0 = y_np < 0.5
+        cls1 = ~cls0
+        ax_dec.scatter(x_np[cls0, 0], x_np[cls0, 1], s=26, color=cyan, edgecolors="#0b1120", lw=0.6, zorder=5)
+        ax_dec.scatter(x_np[cls1, 0], x_np[cls1, 1], s=26, color=coral, edgecolors="#0b1120", lw=0.6, zorder=5)
+        ax_dec.set_xlim(*xlim)
+        ax_dec.set_ylim(*ylim)
+        ax_dec.set_aspect("equal", adjustable="box")
+        ax_dec.tick_params(colors=muted, labelsize=8)
+        for spine in ax_dec.spines.values():
+            spine.set_color(emerald if acc_arr[idx] >= 98.0 else "#334155")
+            spine.set_linewidth(1.8 if acc_arr[idx] >= 98.0 else 1.0)
+        ax_dec.set_title(
+            f"Decision Boundary  |  acc={acc_arr[idx]:5.1f}%",
+            color=emerald if acc_arr[idx] >= 98.0 else fg,
+            fontsize=10.0,
+            fontweight="bold",
+            pad=8,
+        )
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_indices, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -1903,6 +2168,7 @@ __all__ = [
     "animate_2d_landscape",
     "animate_cartpole_evolution",
     "animate_cppn_evolution",
+    "animate_es_hyperneat_evolution",
     "animate_hyperneat_evolution",
     "animate_multiagent_hyperneat_evolution",
     "animate_neat_decision_evolution",

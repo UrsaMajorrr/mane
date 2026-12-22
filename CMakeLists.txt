@@ -32,6 +32,7 @@ add_library(
   csrc/mane/benchmarks.cpp
   csrc/mane/neat.cpp
   csrc/mane/hyperneat.cpp
+  csrc/mane/es_hyperneat.cpp
   csrc/mane/cppn.cpp
 )
 target_include_directories(mane_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
