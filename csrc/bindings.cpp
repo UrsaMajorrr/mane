@@ -2,12 +2,14 @@
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 #include <nanobind/stl/vector.h>
 
 #include "mane/benchmarks.hpp"
 #include "mane/cppn.hpp"
 #include "mane/es_hyperneat.hpp"
 #include "mane/hyperneat.hpp"
+#include "mane/hypernetwork.hpp"
 #include "mane/neat.hpp"
 #include "mane/strategies.hpp"
 
@@ -710,4 +712,59 @@ NB_MODULE(_core, m) {
       nb::arg("center_x") = 0.0f,
       nb::arg("center_y") = 0.0f,
       nb::arg("time_val") = 0.0f);
+
+  // --------------------------------------------------------------------------
+  // HyperNetworks, Dynamic HyperRNN & DCT Compressed Network Search
+  // --------------------------------------------------------------------------
+  nb::class_<mane::HyperNetConfig>(m, "HyperNetConfig")
+      .def(nb::init<>())
+      .def_rw("target_layer_sizes", &mane::HyperNetConfig::target_layer_sizes)
+      .def_rw("embed_dim", &mane::HyperNetConfig::embed_dim)
+      .def_rw("chunk_size", &mane::HyperNetConfig::chunk_size)
+      .def_rw("hidden_dim", &mane::HyperNetConfig::hidden_dim)
+      .def_rw("context_dim", &mane::HyperNetConfig::context_dim)
+      .def_rw("output_scale", &mane::HyperNetConfig::output_scale);
+
+  m.def("hypernet_num_chunks", &mane::hypernet_num_chunks, nb::arg("config"));
+  m.def("hypernet_num_params", &mane::hypernet_num_params, nb::arg("config"));
+  m.def(
+      "hypernet_generate_weights",
+      &mane::hypernet_generate_weights,
+      nb::arg("hyper_params"),
+      nb::arg("config"),
+      nb::arg("context") = nb::none());
+
+  nb::class_<mane::HyperRNNConfig>(m, "HyperRNNConfig")
+      .def(nb::init<>())
+      .def_rw("input_dim", &mane::HyperRNNConfig::input_dim)
+      .def_rw("hidden_dim", &mane::HyperRNNConfig::hidden_dim)
+      .def_rw("output_dim", &mane::HyperRNNConfig::output_dim)
+      .def_rw("hyper_hidden_dim", &mane::HyperRNNConfig::hyper_hidden_dim)
+      .def_rw("z_dim", &mane::HyperRNNConfig::z_dim);
+
+  m.def("hyper_rnn_num_params", &mane::hyper_rnn_num_params, nb::arg("config"));
+  m.def(
+      "hyper_rnn_step",
+      &mane::hyper_rnn_step,
+      nb::arg("params"),
+      nb::arg("x"),
+      nb::arg("h_main"),
+      nb::arg("h_hyper"),
+      nb::arg("config"));
+  m.def(
+      "hyper_rnn_forward",
+      &mane::hyper_rnn_forward,
+      nb::arg("params"),
+      nb::arg("x_seq"),
+      nb::arg("config"));
+
+  nb::class_<mane::DCTConfig>(m, "DCTConfig")
+      .def(nb::init<>())
+      .def_rw("target_layer_sizes", &mane::DCTConfig::target_layer_sizes)
+      .def_rw("num_freqs", &mane::DCTConfig::num_freqs)
+      .def_rw("compress_bias", &mane::DCTConfig::compress_bias)
+      .def_rw("weight_scale", &mane::DCTConfig::weight_scale);
+
+  m.def("dct_num_params", &mane::dct_num_params, nb::arg("config"));
+  m.def("dct_decode_weights", &mane::dct_decode_weights, nb::arg("coeffs"), nb::arg("config"));
 }
