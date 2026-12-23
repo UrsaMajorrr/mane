@@ -279,21 +279,29 @@ std::pair<mx::array, MeesState> mees_ask(const MeesState& state, const MeesConfi
   chunks.reserve(static_cast<size_t>(E));
   for (int e = 0; e < E; ++e) {
     auto& slot = next.emitters[static_cast<size_t>(e)];
-    std::vector<float> eps(static_cast<size_t>(B * N));
-    if (config.antithetic && B >= 2) {
-      int half = B / 2;
+    std::vector<float> eps(static_cast<size_t>(B * N), 0.0f);
+    // Colas et al. (2020) ME-ES: include the noiseless emitter center at slot 0 (eps=0)
+    // so clean Adam-trained policies enter the MAP-Elites archive while contributing 0 ES noise!
+    int start_idx = (B >= 3) ? 1 : 0;
+    int rem = B - start_idx;
+    if (config.antithetic && rem >= 2) {
+      int half = rem / 2;
       for (int i = 0; i < half; ++i) {
+        int r1 = start_idx + i;
+        int r2 = start_idx + i + half;
         for (int d = 0; d < N; ++d) {
           float z = rng.normal();
-          eps[static_cast<size_t>(i * N + d)] = z;
-          eps[static_cast<size_t>((i + half) * N + d)] = -z;
+          eps[static_cast<size_t>(r1 * N + d)] = z;
+          eps[static_cast<size_t>(r2 * N + d)] = -z;
         }
       }
-      if (B % 2 == 1) {
+      if (rem % 2 == 1) {
         for (int d = 0; d < N; ++d) eps[static_cast<size_t>((B - 1) * N + d)] = rng.normal();
       }
     } else {
-      for (int i = 0; i < B * N; ++i) eps[static_cast<size_t>(i)] = rng.normal();
+      for (int i = start_idx; i < B; ++i) {
+        for (int d = 0; d < N; ++d) eps[static_cast<size_t>(i * N + d)] = rng.normal();
+      }
     }
     auto eps_mx = mx::array(eps.data(), {B, N}, mx::float32);
     auto sols = clamp_box(
