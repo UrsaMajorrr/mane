@@ -2,7 +2,9 @@
 
 from mane import benchmarks, functional, viz
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
+from mane.codeepneat import CdnMLXModel, CoDeepNEAT
 from mane.cppn import CPPN
+from mane.dip import DIP
 from mane.dppn import DPPN
 from mane.es_hyperneat import ESHyperNEAT
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
@@ -23,8 +25,11 @@ __all__ = [
     "CMAMAE",
     "CMAME",
     "CMAMEGA",
+    "CdnMLXModel",
+    "CoDeepNEAT",
     "CPPN",
     "DCTEncoder",
+    "DIP",
     "DPPN",
     "ESHyperNEAT",
     "HyperNEAT",

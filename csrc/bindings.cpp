@@ -14,6 +14,8 @@
 #include "mane/novelty.hpp"
 #include "mane/map_elites.hpp"
 #include "mane/qd_emitters.hpp"
+#include "mane/dip.hpp"
+#include "mane/codeepneat.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1219,5 +1221,188 @@ NB_MODULE(_core, m) {
       nb::arg("branches"),
       nb::arg("descriptors"),
       nb::arg("fitness"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // Deep Innovation Protection (DIP) — Risi & Stanley (2021, AAAI)
+  // --------------------------------------------------------------------------
+  m.def(
+      "nsga2_rank_and_crowding_nd",
+      &mane::nsga2_rank_and_crowding_nd,
+      nb::arg("objectives"));
+
+  nb::class_<mane::DipConfig>(m, "DipConfig")
+      .def(nb::init<>())
+      .def_rw("module_dims", &mane::DipConfig::module_dims)
+      .def_rw("protected_modules", &mane::DipConfig::protected_modules)
+      .def_rw("module_mutate_probs", &mane::DipConfig::module_mutate_probs)
+      .def_rw("module_mutate_sigmas", &mane::DipConfig::module_mutate_sigmas)
+      .def_rw("popsize", &mane::DipConfig::popsize)
+      .def_rw("offspring_size", &mane::DipConfig::offspring_size)
+      .def_rw("init_sigma", &mane::DipConfig::init_sigma)
+      .def_rw("crossover_rate", &mane::DipConfig::crossover_rate)
+      .def_rw("age_cap", &mane::DipConfig::age_cap)
+      .def_rw("always_mutate_downstream", &mane::DipConfig::always_mutate_downstream)
+      .def_rw("min_bound", &mane::DipConfig::min_bound)
+      .def_rw("max_bound", &mane::DipConfig::max_bound);
+
+  nb::class_<mane::DipState>(m, "DipState")
+      .def_ro("pop_params", &mane::DipState::pop_params)
+      .def_ro("pop_fitness", &mane::DipState::pop_fitness)
+      .def_ro("pop_ages", &mane::DipState::pop_ages)
+      .def_ro("pop_rank", &mane::DipState::pop_rank)
+      .def_ro("pop_crowding", &mane::DipState::pop_crowding)
+      .def_ro("best_params", &mane::DipState::best_params)
+      .def_ro("best_ages", &mane::DipState::best_ages)
+      .def_ro("best_fitness", &mane::DipState::best_fitness)
+      .def_ro("num_dims", &mane::DipState::num_dims)
+      .def_ro("pareto_front_size", &mane::DipState::pareto_front_size)
+      .def_ro("total_upstream_innovations", &mane::DipState::total_upstream_innovations)
+      .def_ro("generation", &mane::DipState::generation)
+      .def_ro("initialized", &mane::DipState::initialized);
+
+  m.def("dip_init", &mane::dip_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("dip_ask", &mane::dip_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "dip_tell",
+      &mane::dip_tell,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+  m.def(
+      "dip_tell_inplace",
+      &mane::dip_tell_inplace,
+      nb::arg("state"),
+      nb::arg("solutions"),
+      nb::arg("fitness"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // CoDeepNEAT — Miikkulainen et al. (2019, Evolving Deep Neural Networks)
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::CdnLayerType>(m, "CdnLayerType")
+      .value("Linear", mane::CdnLayerType::Linear)
+      .value("Conv2d", mane::CdnLayerType::Conv2d)
+      .value("DepthwiseSep", mane::CdnLayerType::DepthwiseSep)
+      .value("Residual", mane::CdnLayerType::Residual);
+
+  nb::enum_<mane::CdnActivation>(m, "CdnActivation")
+      .value("ReLU", mane::CdnActivation::ReLU)
+      .value("GELU", mane::CdnActivation::GELU)
+      .value("SiLU", mane::CdnActivation::SiLU)
+      .value("Tanh", mane::CdnActivation::Tanh);
+
+  nb::class_<mane::CdnLayerNode>(m, "CdnLayerNode")
+      .def_ro("id", &mane::CdnLayerNode::id)
+      .def_ro("is_input", &mane::CdnLayerNode::is_input)
+      .def_ro("is_output", &mane::CdnLayerNode::is_output)
+      .def_ro("layer_type", &mane::CdnLayerNode::layer_type)
+      .def_ro("width", &mane::CdnLayerNode::width)
+      .def_ro("kernel_size", &mane::CdnLayerNode::kernel_size)
+      .def_ro("activation", &mane::CdnLayerNode::activation)
+      .def_ro("use_norm", &mane::CdnLayerNode::use_norm)
+      .def_ro("dropout", &mane::CdnLayerNode::dropout);
+
+  nb::class_<mane::CdnEdge>(m, "CdnEdge")
+      .def_ro("in_node", &mane::CdnEdge::in_node)
+      .def_ro("out_node", &mane::CdnEdge::out_node)
+      .def_ro("innovation", &mane::CdnEdge::innovation)
+      .def_ro("enabled", &mane::CdnEdge::enabled);
+
+  nb::class_<mane::CdnModuleGenome>(m, "CdnModuleGenome")
+      .def_ro("id", &mane::CdnModuleGenome::id)
+      .def_ro("species_id", &mane::CdnModuleGenome::species_id)
+      .def_ro("nodes", &mane::CdnModuleGenome::nodes)
+      .def_ro("edges", &mane::CdnModuleGenome::edges)
+      .def_ro("fitness", &mane::CdnModuleGenome::fitness)
+      .def_ro("eval_count", &mane::CdnModuleGenome::eval_count);
+
+  nb::class_<mane::CdnBlueprintNode>(m, "CdnBlueprintNode")
+      .def_ro("id", &mane::CdnBlueprintNode::id)
+      .def_ro("is_input", &mane::CdnBlueprintNode::is_input)
+      .def_ro("is_output", &mane::CdnBlueprintNode::is_output)
+      .def_ro("module_species_id", &mane::CdnBlueprintNode::module_species_id);
+
+  nb::class_<mane::CdnBlueprintGenome>(m, "CdnBlueprintGenome")
+      .def_ro("id", &mane::CdnBlueprintGenome::id)
+      .def_ro("species_id", &mane::CdnBlueprintGenome::species_id)
+      .def_ro("nodes", &mane::CdnBlueprintGenome::nodes)
+      .def_ro("edges", &mane::CdnBlueprintGenome::edges)
+      .def_ro("learning_rate", &mane::CdnBlueprintGenome::learning_rate)
+      .def_ro("weight_decay", &mane::CdnBlueprintGenome::weight_decay)
+      .def_ro("fitness", &mane::CdnBlueprintGenome::fitness);
+
+  nb::class_<mane::CdnAssembledLayer>(m, "CdnAssembledLayer")
+      .def_ro("id", &mane::CdnAssembledLayer::id)
+      .def_ro("is_input", &mane::CdnAssembledLayer::is_input)
+      .def_ro("is_output", &mane::CdnAssembledLayer::is_output)
+      .def_ro("layer_type", &mane::CdnAssembledLayer::layer_type)
+      .def_ro("width", &mane::CdnAssembledLayer::width)
+      .def_ro("kernel_size", &mane::CdnAssembledLayer::kernel_size)
+      .def_ro("activation", &mane::CdnAssembledLayer::activation)
+      .def_ro("use_norm", &mane::CdnAssembledLayer::use_norm)
+      .def_ro("dropout", &mane::CdnAssembledLayer::dropout)
+      .def_ro("source_blueprint_node", &mane::CdnAssembledLayer::source_blueprint_node)
+      .def_ro("source_module_id", &mane::CdnAssembledLayer::source_module_id)
+      .def_ro("source_module_species", &mane::CdnAssembledLayer::source_module_species);
+
+  nb::class_<mane::CdnAssembledNetwork>(m, "CdnAssembledNetwork")
+      .def_ro("blueprint_idx", &mane::CdnAssembledNetwork::blueprint_idx)
+      .def_ro("blueprint_id", &mane::CdnAssembledNetwork::blueprint_id)
+      .def_ro("blueprint_species", &mane::CdnAssembledNetwork::blueprint_species)
+      .def_ro("module_indices", &mane::CdnAssembledNetwork::module_indices)
+      .def_ro("layers", &mane::CdnAssembledNetwork::layers)
+      .def_ro("edges", &mane::CdnAssembledNetwork::edges)
+      .def_ro("learning_rate", &mane::CdnAssembledNetwork::learning_rate)
+      .def_ro("weight_decay", &mane::CdnAssembledNetwork::weight_decay)
+      .def_ro("num_modules", &mane::CdnAssembledNetwork::num_modules)
+      .def_ro("depth", &mane::CdnAssembledNetwork::depth);
+
+  nb::class_<mane::CdnConfig>(m, "CdnConfig")
+      .def(nb::init<>())
+      .def_rw("module_popsize", &mane::CdnConfig::module_popsize)
+      .def_rw("blueprint_popsize", &mane::CdnConfig::blueprint_popsize)
+      .def_rw("assemblies_per_gen", &mane::CdnConfig::assemblies_per_gen)
+      .def_rw("target_module_species", &mane::CdnConfig::target_module_species)
+      .def_rw("target_blueprint_species", &mane::CdnConfig::target_blueprint_species)
+      .def_rw("spatial_mode", &mane::CdnConfig::spatial_mode)
+      .def_rw("width_choices", &mane::CdnConfig::width_choices)
+      .def_rw("kernel_choices", &mane::CdnConfig::kernel_choices)
+      .def_rw("max_dropout", &mane::CdnConfig::max_dropout)
+      .def_rw("mod_add_node_rate", &mane::CdnConfig::mod_add_node_rate)
+      .def_rw("mod_add_edge_rate", &mane::CdnConfig::mod_add_edge_rate)
+      .def_rw("mod_mutate_param_rate", &mane::CdnConfig::mod_mutate_param_rate)
+      .def_rw("mod_max_hidden_layers", &mane::CdnConfig::mod_max_hidden_layers)
+      .def_rw("bp_add_node_rate", &mane::CdnConfig::bp_add_node_rate)
+      .def_rw("bp_add_edge_rate", &mane::CdnConfig::bp_add_edge_rate)
+      .def_rw("bp_mutate_ptr_rate", &mane::CdnConfig::bp_mutate_ptr_rate)
+      .def_rw("bp_mutate_lr_rate", &mane::CdnConfig::bp_mutate_lr_rate)
+      .def_rw("bp_max_modules", &mane::CdnConfig::bp_max_modules)
+      .def_rw("lr_min", &mane::CdnConfig::lr_min)
+      .def_rw("lr_max", &mane::CdnConfig::lr_max)
+      .def_rw("wd_min", &mane::CdnConfig::wd_min)
+      .def_rw("wd_max", &mane::CdnConfig::wd_max)
+      .def_rw("crossover_rate", &mane::CdnConfig::crossover_rate)
+      .def_rw("survival_rate", &mane::CdnConfig::survival_rate)
+      .def_rw("elitism", &mane::CdnConfig::elitism);
+
+  nb::class_<mane::CdnState>(m, "CdnState")
+      .def_ro("modules", &mane::CdnState::modules)
+      .def_ro("blueprints", &mane::CdnState::blueprints)
+      .def_ro("best_network", &mane::CdnState::best_network)
+      .def_ro("best_fitness", &mane::CdnState::best_fitness)
+      .def_ro("has_best", &mane::CdnState::has_best)
+      .def_ro("num_module_species", &mane::CdnState::num_module_species)
+      .def_ro("num_blueprint_species", &mane::CdnState::num_blueprint_species)
+      .def_ro("generation", &mane::CdnState::generation);
+
+  m.def("codeepneat_init", &mane::codeepneat_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("codeepneat_ask", &mane::codeepneat_ask, nb::arg("state"), nb::arg("config"));
+  m.def(
+      "codeepneat_tell_inplace",
+      &mane::codeepneat_tell_inplace,
+      nb::arg("state"),
+      nb::arg("fitnesses"),
       nb::arg("config"));
 }

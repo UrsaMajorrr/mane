@@ -3310,6 +3310,256 @@ def animate_map_elites_lineage(
         plt.close(fig)
 
 
+def animate_deep_neuroevolution(
+    dip_history: list[dict[str, Any]],
+    cdn_history: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    fps: int = 8,
+    dpi: int = 120,
+    hold_end_frames: int = 12,
+) -> Path:
+    """Render a 2x2 Deep Neuroevolution showcase pairing:
+      - Left:  **DIP** (Risi & Stanley, 2021) — live (Age vs. Fitness) NSGA-II Pareto front
+               protecting upstream innovations + DIP vs. Standard GA fitness curve.
+      - Right: **CoDeepNEAT** (Miikkulainen et al., 2019) — live assembled 2D CNN macro-DAG
+               colored by Module Species + Validation Accuracy & Complexity curve.
+    """
+    plt, animation, patches, np = _require_viz_deps()
+    import matplotlib.gridspec as gridspec
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#fbbf24"
+    violet = "#a78bfa"
+    species_palette = [cyan, violet, gold, emerald, coral, "#60a5fa", "#f472b6", "#a3e635"]
+
+    if not dip_history or not cdn_history:
+        raise ValueError("animate_deep_neuroevolution requires non-empty dip_history and cdn_history")
+
+    n_frames = len(dip_history)
+    dip_gens = np.array([h["gen"] for h in dip_history], dtype=np.int32)
+    dip_best = np.array([h["dip_best"] for h in dip_history], dtype=np.float32)
+    ga_best = np.array([h["ga_best"] for h in dip_history], dtype=np.float32)
+    max_age_all = max(12.0, max(float(np.max(h["ages"])) if len(h["ages"]) else 1.0 for h in dip_history) * 1.1)
+
+    cdn_gens = np.array([h["gen"] for h in cdn_history], dtype=np.int32)
+    cdn_accs = np.array([h["val_acc"] * 100.0 for h in cdn_history], dtype=np.float32)
+    cdn_mean_accs = np.array([h["mean_acc"] * 100.0 for h in cdn_history], dtype=np.float32)
+
+    layer_short = {0: "Lin", 1: "Conv", 2: "DWSep", 3: "Res"}
+    act_short = {0: "ReLU", 1: "GELU", 2: "SiLU", 3: "Tanh"}
+
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * hold_end_frames
+
+    fig = plt.figure(figsize=(14.6, 8.2), facecolor=bg)
+    gs = gridspec.GridSpec(
+        2, 2, height_ratios=[1.55, 1.0], hspace=0.32, wspace=0.20,
+        left=0.06, right=0.96, top=0.84, bottom=0.08
+    )
+    ax_pareto = fig.add_subplot(gs[0, 0])
+    ax_dag = fig.add_subplot(gs[0, 1])
+    ax_dip_c = fig.add_subplot(gs[1, 0])
+    ax_cdn_c = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE Deep Neuroevolution  —  DIP (Risi & Stanley, 2021)  &  CoDeepNEAT (Miikkulainen et al., 2019)",
+        color=fg, fontsize=12.8, fontweight="bold", y=0.964,
+    )
+    sub_txt = fig.text(0.5, 0.914, "", ha="center", va="center", color=muted, fontsize=9.3)
+
+    def _draw_dag(ax, plan_dict: dict[str, Any], gen_c: int, val_acc: float):
+        ax.clear()
+        ax.set_facecolor(panel_bg)
+        layers = plan_dict["layers"]
+        edges = plan_dict["edges"]
+        L = len(layers)
+
+        # Assign topological depth column; wrap cleanly into 2 rows when depth > 4 so boxes never overlap!
+        col = [0] * L
+        for u, v in edges:
+            col[v] = max(col[v], col[u] + 1)
+        max_col = max(1, max(col))
+        by_col: dict[int, list[int]] = {}
+        for i in range(L):
+            by_col.setdefault(col[i], []).append(i)
+
+        n_cols_total = max_col + 1
+        two_rows = n_cols_total > 5
+        cols_per_row = (n_cols_total + 1) // 2 if two_rows else n_cols_total
+        bw = min(0.155, 0.72 / max(1, cols_per_row))
+        bh = 0.24 if two_rows else 0.28
+
+        coords: dict[int, tuple[float, float]] = {}
+        for c_idx, ids in by_col.items():
+            if two_rows:
+                row = 0 if c_idx < cols_per_row else 1
+                rc = c_idx if row == 0 else (c_idx - cols_per_row)
+                # Snake row 1 right-to-left so the transition from row 0's end flows naturally down!
+                x = (rc / max(1, cols_per_row - 1)) if row == 0 else (1.0 - rc / max(1, cols_per_row - 1))
+                base_y = 0.74 if row == 0 else 0.26
+                spread = 0.14
+            else:
+                x = c_idx / float(max_col)
+                base_y = 0.50
+                spread = 0.30
+            m = len(ids)
+            for j, nid in enumerate(ids):
+                y = base_y if m == 1 else (base_y - spread + 2.0 * spread * j / float(m - 1))
+                coords[nid] = (x, y)
+
+        # Draw directed edges (curve skip connections cleanly)
+        for u, v in edges:
+            x0, y0 = coords[u]
+            x1, y1 = coords[v]
+            is_skip = (col[v] - col[u]) > 1
+            rad = 0.20 if is_skip else 0.0
+            arr = patches.FancyArrowPatch(
+                (x0, y0), (x1, y1),
+                connectionstyle=f"arc3,rad={rad}",
+                arrowstyle="-|>",
+                mutation_scale=10,
+                lw=1.7 if is_skip else 1.4,
+                color=gold if is_skip else "#94a3b8",
+                alpha=0.88 if is_skip else 0.75,
+                shrinkA=16, shrinkB=16,
+                zorder=2,
+            )
+            ax.add_patch(arr)
+
+        # Draw layer boxes colored by CoDeepNEAT Module Species
+        fs = 6.3 if two_rows else 7.0
+        for i, lyr in enumerate(layers):
+            x, y = coords[i]
+            if lyr["is_input"]:
+                fc, ec, lbl = "#1e293b", cyan, "IN\n16×16"
+            elif lyr["is_output"]:
+                fc, ec, lbl = "#1e293b", emerald, "GAP\nHead"
+            else:
+                sp = int(lyr["species"])
+                ec = species_palette[sp % len(species_palette)]
+                fc = "#162033"
+                lt = layer_short.get(int(lyr["type"]), "Blk")
+                ac = act_short.get(int(lyr["act"]), "")
+                lbl = f"{lt} {lyr['k']}×{lyr['k']}\nC={lyr['w']} {ac}\n[Sp {sp}]"
+            box = patches.FancyBboxPatch(
+                (x - bw * 0.5, y - bh * 0.5), bw, bh,
+                boxstyle="round,pad=0.012,rounding_size=0.025",
+                facecolor=fc, edgecolor=ec, lw=1.7, zorder=4,
+            )
+            ax.add_patch(box)
+            ax.text(x, y, lbl, ha="center", va="center", color=fg, fontsize=fs, fontweight="bold", zorder=5)
+
+        ax.set_xlim(-0.14, 1.14)
+        ax.set_ylim(-0.06, 1.08)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        ax.set_title(
+            f"CoDeepNEAT Evolved 2D CNN Macro-DAG (Gen {gen_c})\n"
+            f"Val Acc: {val_acc*100:5.1f}%  |  Modules: {plan_dict['num_modules']}  |  Depth: {plan_dict['depth']}  |  "
+            f"Params: {plan_dict['params']:,}  |  LR: {plan_dict['lr']:.4f}",
+            color=emerald if val_acc >= 0.90 else cyan, fontsize=9.0, fontweight="bold", pad=6,
+        )
+        for sp in ax.spines.values():
+            sp.set_color(emerald if val_acc >= 0.90 else cyan)
+            sp.set_linewidth(1.5)
+
+    def _draw_frame(idx: int):
+        hd = dip_history[idx]
+        c_idx = min(len(cdn_history) - 1, int(round(idx * (len(cdn_history) - 1) / max(1, n_frames - 1))))
+        hc = cdn_history[c_idx]
+
+        sub_txt.set_text(
+            f"DIP Gen {hd['gen']:3d}/{int(dip_gens[-1])} (Upstream Innovations: {hd['innovs']})   •   "
+            f"CoDeepNEAT Gen {hc['gen']:2d}/{int(cdn_gens[-1])} "
+            f"(Module Species: {hc['mod_sp']}, Blueprint Species: {hc['bp_sp']}) on Metal GPU"
+        )
+
+        # --- Top-Left: DIP NSGA-II Pareto Front (Age vs. Fitness) ---
+        ax_pareto.clear()
+        ax_pareto.set_facecolor(panel_bg)
+        ages = np.asarray(hd["ages"], dtype=np.float32)
+        fits = np.asarray(hd["fits"], dtype=np.float32)
+        ranks = np.asarray(hd["ranks"], dtype=np.int32)
+
+        dom = ranks > 0
+        f0 = ranks == 0
+        if np.any(dom):
+            ax_pareto.scatter(ages[dom], fits[dom], s=30, color="#475569", alpha=0.65, edgecolors="none", label="Dominated", zorder=3)
+        if np.any(f0):
+            ord0 = np.argsort(ages[f0])
+            a0, y0 = ages[f0][ord0], fits[f0][ord0]
+            ax_pareto.plot(a0, y0, color=emerald, lw=2.0, ls="--", alpha=0.8, zorder=4)
+            ax_pareto.scatter(a0, y0, s=62, color=cyan, edgecolors=emerald, lw=1.2, label="NSGA-II Front 0 (Protected)", zorder=5)
+
+        ax_pareto.axvspan(-0.8, 3.5, color=cyan, alpha=0.08, zorder=1)
+        ax_pareto.text(1.3, 0.94, "Innovation\nShield Zone\n(Age 0–3)", ha="center", va="top", color=cyan, fontsize=7.6, alpha=0.85)
+        ax_pareto.set_xlim(-1.0, max_age_all)
+        ax_pareto.set_ylim(0.0, 1.02)
+        ax_pareto.set_xlabel("Upstream Encoder Age (Generations Since Mutation)", color=muted, fontsize=8.3)
+        ax_pareto.set_ylabel("Coupled Task Fitness", color=muted, fontsize=8.3)
+        ax_pareto.set_title(
+            f"DIP NSGA-II Pareto Front (Gen {hd['gen']})\n"
+            f"Front-0 Size: {int(np.sum(f0))}  |  DIP Best: {hd['dip_best']:.3f} vs GA: {hd['ga_best']:.3f}",
+            color=cyan, fontsize=9.2, fontweight="bold", pad=6,
+        )
+        ax_pareto.tick_params(colors=muted, labelsize=8.0)
+        ax_pareto.grid(True, color="#1e293b", lw=0.7)
+        ax_pareto.legend(loc="lower right", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        for sp in ax_pareto.spines.values():
+            sp.set_color(cyan)
+            sp.set_linewidth(1.4)
+
+        # --- Top-Right: CoDeepNEAT Macro-DAG ---
+        _draw_dag(ax_dag, hc["best_plan"], int(hc["gen"]), float(hc["val_acc"]))
+
+        # --- Bottom-Left: DIP vs Standard GA Credit-Assignment Curve ---
+        ax_dip_c.clear()
+        ax_dip_c.set_facecolor(panel_bg)
+        end_d = idx + 1
+        ax_dip_c.plot(dip_gens[:end_d], dip_best[:end_d], color=emerald, lw=2.5, label="DIP (NSGA-II Age Protection)")
+        ax_dip_c.plot(dip_gens[:end_d], ga_best[:end_d], color=coral, lw=2.2, ls="--", label="Standard GA (No Protection)")
+        ax_dip_c.fill_between(dip_gens[:end_d], ga_best[:end_d], dip_best[:end_d], color=emerald, alpha=0.12)
+        ax_dip_c.set_xlim(int(dip_gens[0]), max(int(dip_gens[-1]), int(dip_gens[0]) + 1))
+        ax_dip_c.set_ylim(0.0, max(0.65, float(dip_best.max()) * 1.15))
+        ax_dip_c.set_xlabel("Generation", color=muted, fontsize=8.3)
+        ax_dip_c.set_ylabel("Best End-to-End Fitness", color=muted, fontsize=8.3)
+        ax_dip_c.set_title("Coupled Encoder → Controller Credit Assignment", color=fg, fontsize=9.2, fontweight="bold", pad=5)
+        ax_dip_c.tick_params(colors=muted, labelsize=8.0)
+        ax_dip_c.grid(True, color="#1e293b", lw=0.7)
+        ax_dip_c.legend(loc="upper left", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.8)
+        for sp in ax_dip_c.spines.values():
+            sp.set_color("#334155")
+
+        # --- Bottom-Right: CoDeepNEAT 2D CNN NAS Progress ---
+        ax_cdn_c.clear()
+        ax_cdn_c.set_facecolor(panel_bg)
+        end_c = c_idx + 1
+        ax_cdn_c.plot(cdn_gens[:end_c], cdn_accs[:end_c], color=emerald, lw=2.5, marker="o", ms=4.5, label="Best Evolved CNN Val Acc (%)")
+        ax_cdn_c.plot(cdn_gens[:end_c], cdn_mean_accs[:end_c], color=violet, lw=2.0, ls="--", marker="s", ms=3.5, label="Population Mean Val Acc (%)")
+        ax_cdn_c.set_xlim(int(cdn_gens[0]), max(int(cdn_gens[-1]), int(cdn_gens[0]) + 1))
+        ax_cdn_c.set_ylim(20.0, 105.0)
+        ax_cdn_c.set_xlabel("CoDeepNEAT Generation", color=muted, fontsize=8.3)
+        ax_cdn_c.set_ylabel("Validation Accuracy (%)", color=muted, fontsize=8.3)
+        ax_cdn_c.set_title("CoDeepNEAT 2D CNN Architecture Search (4-Class Textures)", color=fg, fontsize=9.2, fontweight="bold", pad=5)
+        ax_cdn_c.tick_params(colors=muted, labelsize=8.0)
+        ax_cdn_c.grid(True, color="#1e293b", lw=0.7)
+        ax_cdn_c.legend(loc="lower right", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.8)
+        for sp in ax_cdn_c.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -3317,6 +3567,7 @@ __all__ = [
     "animate_2d_landscape",
     "animate_cartpole_evolution",
     "animate_cppn_evolution",
+    "animate_deep_neuroevolution",
     "animate_es_hyperneat_evolution",
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",
