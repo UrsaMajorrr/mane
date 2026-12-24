@@ -21,6 +21,7 @@
 #include "mane/nca.hpp"
 #include "mane/ndp.hpp"
 #include "mane/poet.hpp"
+#include "mane/enas.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1754,4 +1755,248 @@ NB_MODULE(_core, m) {
       nb::arg("candidate_vecs"),
       nb::arg("archive_vecs"),
       nb::arg("k") = 5);
+
+  // --------------------------------------------------------------------------
+  // Chapter 10: Evolutionary Neural Architecture Search (ENAS)
+  //   Backprop NEAT bridge, RecurrentNAS (RNN/LSTM Cells), AmoebaNet
+  //   Regularized Evolution, Multi-Objective NSGA-Net, Multitask Soft-Ordering
+  // --------------------------------------------------------------------------
+  m.def(
+      "neat_get_trainable_params",
+      &mane::neat_get_trainable_params,
+      nb::arg("genome"));
+  m.def(
+      "neat_set_trainable_params",
+      &mane::neat_set_trainable_params,
+      nb::arg("genome"),
+      nb::arg("conn_weights"),
+      nb::arg("node_biases"),
+      nb::arg("clamp_val") = 8.0f);
+  m.def(
+      "neat_with_population",
+      &mane::neat_with_population,
+      nb::arg("state"),
+      nb::arg("population"));
+
+  nb::enum_<mane::RnnNodeOp>(m, "RnnNodeOp")
+      .value("InputX", mane::RnnNodeOp::InputX)
+      .value("InputH", mane::RnnNodeOp::InputH)
+      .value("InputC", mane::RnnNodeOp::InputC)
+      .value("Add", mane::RnnNodeOp::Add)
+      .value("Mul", mane::RnnNodeOp::Mul)
+      .value("Sub", mane::RnnNodeOp::Sub)
+      .value("Tanh", mane::RnnNodeOp::Tanh)
+      .value("Sigmoid", mane::RnnNodeOp::Sigmoid)
+      .value("ReLU", mane::RnnNodeOp::ReLU)
+      .value("SiLU", mane::RnnNodeOp::SiLU)
+      .value("Blend", mane::RnnNodeOp::Blend);
+
+  nb::class_<mane::RnnCellNode>(m, "RnnCellNode")
+      .def(nb::init<>())
+      .def_rw("id", &mane::RnnCellNode::id)
+      .def_rw("op", &mane::RnnCellNode::op)
+      .def_rw("is_input", &mane::RnnCellNode::is_input)
+      .def_rw("is_output_h", &mane::RnnCellNode::is_output_h)
+      .def_rw("is_output_c", &mane::RnnCellNode::is_output_c);
+
+  nb::class_<mane::RnnCellEdge>(m, "RnnCellEdge")
+      .def(nb::init<>())
+      .def_rw("in_node", &mane::RnnCellEdge::in_node)
+      .def_rw("out_node", &mane::RnnCellEdge::out_node)
+      .def_rw("enabled", &mane::RnnCellEdge::enabled);
+
+  nb::class_<mane::RnnCellGenome>(m, "RnnCellGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::RnnCellGenome::id)
+      .def_rw("parent_id", &mane::RnnCellGenome::parent_id)
+      .def_rw("nodes", &mane::RnnCellGenome::nodes)
+      .def_rw("edges", &mane::RnnCellGenome::edges)
+      .def_rw("hidden_size", &mane::RnnCellGenome::hidden_size)
+      .def_rw("learning_rate", &mane::RnnCellGenome::learning_rate)
+      .def_rw("fitness", &mane::RnnCellGenome::fitness)
+      .def_rw("num_gates", &mane::RnnCellGenome::num_gates)
+      .def_rw("depth", &mane::RnnCellGenome::depth);
+
+  nb::class_<mane::RnnNasConfig>(m, "RnnNasConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::RnnNasConfig::popsize)
+      .def_rw("tournament_size", &mane::RnnNasConfig::tournament_size)
+      .def_rw("max_nodes", &mane::RnnNasConfig::max_nodes)
+      .def_rw("hidden_size", &mane::RnnNasConfig::hidden_size)
+      .def_rw("use_cell_state", &mane::RnnNasConfig::use_cell_state)
+      .def_rw("add_node_rate", &mane::RnnNasConfig::add_node_rate)
+      .def_rw("add_edge_rate", &mane::RnnNasConfig::add_edge_rate)
+      .def_rw("mutate_op_rate", &mane::RnnNasConfig::mutate_op_rate)
+      .def_rw("mutate_lr_rate", &mane::RnnNasConfig::mutate_lr_rate)
+      .def_rw("crossover_rate", &mane::RnnNasConfig::crossover_rate)
+      .def_rw("lr_min", &mane::RnnNasConfig::lr_min)
+      .def_rw("lr_max", &mane::RnnNasConfig::lr_max)
+      .def_rw("elitism", &mane::RnnNasConfig::elitism);
+
+  nb::class_<mane::RnnNasState>(m, "RnnNasState")
+      .def_ro("population", &mane::RnnNasState::population)
+      .def_ro("best_genome", &mane::RnnNasState::best_genome)
+      .def_ro("best_fitness", &mane::RnnNasState::best_fitness)
+      .def_ro("has_best", &mane::RnnNasState::has_best)
+      .def_ro("generation", &mane::RnnNasState::generation);
+
+  m.def("rnn_cell_lstm_seed", &mane::rnn_cell_lstm_seed, nb::arg("hidden_size") = 32, nb::arg("lr") = 5e-3f);
+  m.def("rnn_cell_gru_seed", &mane::rnn_cell_gru_seed, nb::arg("hidden_size") = 32, nb::arg("lr") = 5e-3f);
+  m.def("rnn_cell_simple_seed", &mane::rnn_cell_simple_seed, nb::arg("hidden_size") = 32, nb::arg("lr") = 5e-3f);
+  m.def("rnn_cell_topo_order", &mane::rnn_cell_topo_order, nb::arg("genome"));
+  m.def("rnn_nas_init", &mane::rnn_nas_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("rnn_nas_ask", &mane::rnn_nas_ask, nb::arg("state"));
+  m.def("rnn_nas_tell", &mane::rnn_nas_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("config"));
+
+  nb::enum_<mane::AmoebaOp>(m, "AmoebaOp")
+      .value("Identity", mane::AmoebaOp::Identity)
+      .value("Zero", mane::AmoebaOp::Zero)
+      .value("SepConv3x3", mane::AmoebaOp::SepConv3x3)
+      .value("SepConv5x5", mane::AmoebaOp::SepConv5x5)
+      .value("DilConv3x3", mane::AmoebaOp::DilConv3x3)
+      .value("Conv1x1", mane::AmoebaOp::Conv1x1)
+      .value("AvgPool3x3", mane::AmoebaOp::AvgPool3x3)
+      .value("MaxPool3x3", mane::AmoebaOp::MaxPool3x3);
+
+  nb::class_<mane::AmoebaBlock>(m, "AmoebaBlock")
+      .def(nb::init<>())
+      .def_rw("in1", &mane::AmoebaBlock::in1)
+      .def_rw("op1", &mane::AmoebaBlock::op1)
+      .def_rw("in2", &mane::AmoebaBlock::in2)
+      .def_rw("op2", &mane::AmoebaBlock::op2);
+
+  nb::class_<mane::AmoebaCellGenome>(m, "AmoebaCellGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::AmoebaCellGenome::id)
+      .def_rw("parent_id", &mane::AmoebaCellGenome::parent_id)
+      .def_rw("birth_step", &mane::AmoebaCellGenome::birth_step)
+      .def_rw("normal_blocks", &mane::AmoebaCellGenome::normal_blocks)
+      .def_rw("reduce_blocks", &mane::AmoebaCellGenome::reduce_blocks)
+      .def_rw("base_channels", &mane::AmoebaCellGenome::base_channels)
+      .def_rw("learning_rate", &mane::AmoebaCellGenome::learning_rate)
+      .def_rw("fitness", &mane::AmoebaCellGenome::fitness)
+      .def_rw("accuracy", &mane::AmoebaCellGenome::accuracy)
+      .def_rw("param_count", &mane::AmoebaCellGenome::param_count)
+      .def_rw("flops_k", &mane::AmoebaCellGenome::flops_k);
+
+  nb::class_<mane::AmoebaConfig>(m, "AmoebaConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::AmoebaConfig::popsize)
+      .def_rw("sample_size", &mane::AmoebaConfig::sample_size)
+      .def_rw("num_blocks", &mane::AmoebaConfig::num_blocks)
+      .def_rw("base_channels", &mane::AmoebaConfig::base_channels)
+      .def_rw("num_cells", &mane::AmoebaConfig::num_cells)
+      .def_rw("input_hw", &mane::AmoebaConfig::input_hw)
+      .def_rw("op_mutate_prob", &mane::AmoebaConfig::op_mutate_prob)
+      .def_rw("lr_mutate_prob", &mane::AmoebaConfig::lr_mutate_prob)
+      .def_rw("lr_min", &mane::AmoebaConfig::lr_min)
+      .def_rw("lr_max", &mane::AmoebaConfig::lr_max);
+
+  nb::class_<mane::AmoebaState>(m, "AmoebaState")
+      .def_ro("queue", &mane::AmoebaState::queue)
+      .def_ro("history", &mane::AmoebaState::history)
+      .def_ro("best_genome", &mane::AmoebaState::best_genome)
+      .def_ro("best_fitness", &mane::AmoebaState::best_fitness)
+      .def_ro("has_best", &mane::AmoebaState::has_best)
+      .def_ro("step", &mane::AmoebaState::step);
+
+  m.def(
+      "amoeba_estimate_cost",
+      &mane::amoeba_estimate_cost,
+      nb::arg("genome"),
+      nb::arg("input_channels") = 3,
+      nb::arg("input_hw") = 16,
+      nb::arg("num_classes") = 4);
+  m.def("amoeba_init", &mane::amoeba_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("amoeba_propose", &mane::amoeba_propose, nb::arg("state"), nb::arg("config"));
+  m.def("amoeba_tell_one", &mane::amoeba_tell_one, nb::arg("state"), nb::arg("evaluated_child"), nb::arg("config"));
+  m.def("amoeba_ask_batch", &mane::amoeba_ask_batch, nb::arg("state"), nb::arg("batch_size"), nb::arg("config"));
+  m.def("amoeba_tell_batch", &mane::amoeba_tell_batch, nb::arg("state"), nb::arg("evaluated_children"), nb::arg("config"));
+
+  m.def(
+      "mo_hypervolume_2d",
+      &mane::mo_hypervolume_2d,
+      nb::arg("points"),
+      nb::arg("ref_x") = 0.0f,
+      nb::arg("ref_y") = 0.0f);
+
+  nb::class_<mane::MoNasConfig>(m, "MoNasConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::MoNasConfig::popsize)
+      .def_rw("offspring_size", &mane::MoNasConfig::offspring_size)
+      .def_rw("num_blocks", &mane::MoNasConfig::num_blocks)
+      .def_rw("base_channels", &mane::MoNasConfig::base_channels)
+      .def_rw("channel_choices", &mane::MoNasConfig::channel_choices)
+      .def_rw("crossover_rate", &mane::MoNasConfig::crossover_rate)
+      .def_rw("op_mutate_prob", &mane::MoNasConfig::op_mutate_prob)
+      .def_rw("channel_mutate_prob", &mane::MoNasConfig::channel_mutate_prob)
+      .def_rw("ref_accuracy", &mane::MoNasConfig::ref_accuracy)
+      .def_rw("ref_neg_log_params", &mane::MoNasConfig::ref_neg_log_params);
+
+  nb::class_<mane::MoNasState>(m, "MoNasState")
+      .def_ro("population", &mane::MoNasState::population)
+      .def_ro("ranks", &mane::MoNasState::ranks)
+      .def_ro("crowding", &mane::MoNasState::crowding)
+      .def_ro("pareto_front", &mane::MoNasState::pareto_front)
+      .def_ro("hypervolume", &mane::MoNasState::hypervolume)
+      .def_ro("generation", &mane::MoNasState::generation);
+
+  m.def("monas_init", &mane::monas_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("monas_ask", &mane::monas_ask, nb::arg("state"), nb::arg("config"));
+  m.def("monas_tell", &mane::monas_tell, nb::arg("state"), nb::arg("evaluated_offspring"), nb::arg("config"));
+
+  nb::enum_<mane::SoftModuleType>(m, "SoftModuleType")
+      .value("Linear", mane::SoftModuleType::Linear)
+      .value("Residual", mane::SoftModuleType::Residual)
+      .value("Bottleneck", mane::SoftModuleType::Bottleneck)
+      .value("Gated", mane::SoftModuleType::Gated);
+
+  nb::class_<mane::SoftModuleSpec>(m, "SoftModuleSpec")
+      .def(nb::init<>())
+      .def_rw("type", &mane::SoftModuleSpec::type)
+      .def_rw("activation", &mane::SoftModuleSpec::activation)
+      .def_rw("dropout", &mane::SoftModuleSpec::dropout);
+
+  nb::class_<mane::SoftOrderGenome>(m, "SoftOrderGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::SoftOrderGenome::id)
+      .def_rw("parent_id", &mane::SoftOrderGenome::parent_id)
+      .def_rw("num_tasks", &mane::SoftOrderGenome::num_tasks)
+      .def_rw("num_modules", &mane::SoftOrderGenome::num_modules)
+      .def_rw("depth", &mane::SoftOrderGenome::depth)
+      .def_rw("hidden_dim", &mane::SoftOrderGenome::hidden_dim)
+      .def_rw("modules", &mane::SoftOrderGenome::modules)
+      .def_rw("routing_logits", &mane::SoftOrderGenome::routing_logits)
+      .def_rw("learning_rate", &mane::SoftOrderGenome::learning_rate)
+      .def_rw("routing_temperature", &mane::SoftOrderGenome::routing_temperature)
+      .def_rw("mean_accuracy", &mane::SoftOrderGenome::mean_accuracy)
+      .def_rw("task_accuracies", &mane::SoftOrderGenome::task_accuracies)
+      .def_rw("fitness", &mane::SoftOrderGenome::fitness);
+
+  nb::class_<mane::MultitaskNasConfig>(m, "MultitaskNasConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::MultitaskNasConfig::popsize)
+      .def_rw("num_tasks", &mane::MultitaskNasConfig::num_tasks)
+      .def_rw("num_modules", &mane::MultitaskNasConfig::num_modules)
+      .def_rw("depth", &mane::MultitaskNasConfig::depth)
+      .def_rw("hidden_dim", &mane::MultitaskNasConfig::hidden_dim)
+      .def_rw("tournament_size", &mane::MultitaskNasConfig::tournament_size)
+      .def_rw("elitism", &mane::MultitaskNasConfig::elitism)
+      .def_rw("module_mutate_rate", &mane::MultitaskNasConfig::module_mutate_rate)
+      .def_rw("routing_mutate_rate", &mane::MultitaskNasConfig::routing_mutate_rate)
+      .def_rw("routing_mutate_std", &mane::MultitaskNasConfig::routing_mutate_std)
+      .def_rw("crossover_rate", &mane::MultitaskNasConfig::crossover_rate)
+      .def_rw("lr_min", &mane::MultitaskNasConfig::lr_min)
+      .def_rw("lr_max", &mane::MultitaskNasConfig::lr_max);
+
+  nb::class_<mane::MultitaskNasState>(m, "MultitaskNasState")
+      .def_ro("population", &mane::MultitaskNasState::population)
+      .def_ro("best_genome", &mane::MultitaskNasState::best_genome)
+      .def_ro("best_fitness", &mane::MultitaskNasState::best_fitness)
+      .def_ro("has_best", &mane::MultitaskNasState::has_best)
+      .def_ro("generation", &mane::MultitaskNasState::generation);
+
+  m.def("mtnas_init", &mane::mtnas_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("mtnas_ask", &mane::mtnas_ask, nb::arg("state"));
+  m.def("mtnas_tell", &mane::mtnas_tell, nb::arg("state"), nb::arg("evaluated_pop"), nb::arg("config"));
 }

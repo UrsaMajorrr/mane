@@ -4395,11 +4395,24 @@ def animate_poet_gym_showcase(
         plt.close(fig)
 
 
+from mane.nas_viz import (
+    animate_amoebanet_and_multiobjective_nas,
+    animate_backprop_neat_and_rnn,
+    draw_amoeba_aging_window,
+    draw_amoeba_cell_dag,
+    draw_backprop_neat_topology,
+    draw_pareto_front,
+    draw_rnn_cell_dag,
+    draw_soft_order_routing,
+)
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
+    "animate_amoebanet_and_multiobjective_nas",
+    "animate_backprop_neat_and_rnn",
     "animate_cartpole_evolution",
     "animate_cppn_3d_gallery",
     "animate_cppn_evolution",
@@ -4419,6 +4432,12 @@ __all__ = [
     "animate_qd_illumination",
     "animate_robots_showcase",
     "animate_rtneat_arena",
+    "draw_amoeba_aging_window",
+    "draw_amoeba_cell_dag",
+    "draw_backprop_neat_topology",
+    "draw_pareto_front",
+    "draw_rnn_cell_dag",
+    "draw_soft_order_routing",
     "record_2d_optimization",
     "record_cartpole_episode",
 ]

@@ -6,6 +6,18 @@ from mane.codeepneat import CdnMLXModel, CoDeepNEAT
 from mane.cppn import CPPN
 from mane.dip import DIP
 from mane.dppn import DPPN
+from mane.enas import (
+    AmoebaMLXModel,
+    AmoebaNet,
+    BackpropNEAT,
+    BackpropNeatModule,
+    EvolvedRecurrentCell,
+    EvolvedSequenceModel,
+    MultiObjectiveNAS,
+    MultitaskNAS,
+    RecurrentNAS,
+    SoftOrderMLXModel,
+)
 from mane.es_hyperneat import ESHyperNEAT
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
@@ -26,6 +38,10 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "AmoebaMLXModel",
+    "AmoebaNet",
+    "BackpropNEAT",
+    "BackpropNeatModule",
     "BipedalWalkerPOET",
     "CANEAT",
     "CartPole",
@@ -41,6 +57,8 @@ __all__ = [
     "DPPN",
     "EnhancedPOET",
     "ESHyperNEAT",
+    "EvolvedRecurrentCell",
+    "EvolvedSequenceModel",
     "GCA",
     "GymPoetEnv",
     "HyperNCA",
@@ -54,6 +72,8 @@ __all__ = [
     "MazeRobot",
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",
+    "MultiObjectiveNAS",
+    "MultitaskNAS",
     "NCA",
     "NDP",
     "NEAT",
@@ -68,10 +88,12 @@ __all__ = [
     "PoetGymConfig",
     "PoetNiche",
     "Policy",
+    "RecurrentNAS",
     "RtNEAT",
     "RtNeatArena",
     "SimpleGA",
     "SNES",
+    "SoftOrderMLXModel",
     "Strategy",
     "Substrate",
     "benchmarks",
