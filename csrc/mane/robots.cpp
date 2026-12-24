@@ -506,6 +506,169 @@ std::pair<mx::array, mx::array> metal_maze_rollout_mlp(
     const mx::array& walls,
     const MazeSpec& maze,
     int max_steps) {
+  int P = params.shape(0);
+  int W = walls.shape(0);
+  int stride = params.shape(1);
+  auto fparams = mx::array(
+      {maze.start_x, maze.start_y, maze.start_heading, maze.goal_x, maze.goal_y,
+       maze.goal_radius, maze.robot_radius, maze.sensor_range},
+      mx::float32);
+
+  // Coalesced zero-spill fast path for 2-layer [10, H, 2] MLPs (saturates Metal SIMD + SRAM wall cache!)
+  if (layer_sizes.size() == 3 && W <= 64) {
+    static const auto fast_kernel = mx::fast::metal_kernel(
+        "mane_maze_robot_mlp2_coal",
+        {"params_t", "walls", "meta", "fparams"},
+        {"fitness_out", "final_xy"},
+        R"(
+          uint p = thread_position_in_grid.x;
+          uint P = uint(meta[0]);
+          uint W = uint(meta[1]);
+          uint H = uint(meta[2]);
+          int max_steps = meta[3];
+
+          threadgroup float tg_w[256];
+          uint lid = thread_position_in_threadgroup.x;
+          uint tgs = threads_per_threadgroup.x;
+          uint w4 = W * 4;
+          for (uint k = lid; k < w4; k += tgs) tg_w[k] = walls[k];
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+
+          if (p >= P) return;
+
+          float x = fparams[0];
+          float y = fparams[1];
+          float heading = fparams[2];
+          float gx = fparams[3];
+          float gy = fparams[4];
+          float goal_r = fparams[5];
+          float rob_r = fparams[6];
+          float s_range = fparams[7];
+          float inv_sr = 1.0f / s_range;
+          float rob_r2 = rob_r * rob_r;
+
+          float start_d = metal::sqrt((gx - x) * (gx - x) + (gy - y) * (gy - y)) + 1e-6f;
+          bool reached = false;
+          int goal_step = max_steps;
+          const float PI = 3.14159265358979323846f;
+          const float b2_0 = params_t[(13 * H + 0) * P + p];
+          const float b2_1 = params_t[(13 * H + 1) * P + p];
+          const float ray_ang[6] = {-1.57079633f, -0.78539816f, -0.26179939f, 0.26179939f, 0.78539816f, 1.57079633f};
+
+          for (int t = 0; t < max_steps; ++t) {
+            float o0, o1, o2, o3, o4, o5;
+            for (int r = 0; r < 6; ++r) {
+              float ang = heading + ray_ang[r];
+              float dx = metal::fast::cos(ang);
+              float dy = metal::fast::sin(ang);
+              float best_t = s_range;
+              for (uint w = 0; w < W; ++w) {
+                float x1 = tg_w[w * 4 + 0], y1 = tg_w[w * 4 + 1];
+                float x2 = tg_w[w * 4 + 2], y2 = tg_w[w * 4 + 3];
+                float sx = x2 - x1, sy = y2 - y1;
+                float denom = dx * sy - dy * sx;
+                if (metal::abs(denom) > 1e-7f) {
+                  float inv_d = 1.0f / denom;
+                  float qx = x1 - x, qy = y1 - y;
+                  float tt = (qx * sy - qy * sx) * inv_d;
+                  float uu = (qx * dy - qy * dx) * inv_d;
+                  if (tt >= 0.0f && uu >= 0.0f && uu <= 1.0f && tt < best_t) best_t = tt;
+                }
+              }
+              float val = best_t * inv_sr;
+              if (r == 0) o0 = val; else if (r == 1) o1 = val; else if (r == 2) o2 = val;
+              else if (r == 3) o3 = val; else if (r == 4) o4 = val; else o5 = val;
+            }
+            float rel = metal::atan2(gy - y, gx - x) - heading;
+            if (rel > PI) rel -= 2.0f * PI;
+            if (rel < -PI) rel += 2.0f * PI;
+            float o6 = (metal::abs(rel) <= 0.78539816f) ? 1.0f : 0.0f;
+            float o7 = (rel > 0.78539816f && rel <= 2.35619449f) ? 1.0f : 0.0f;
+            float o8 = (metal::abs(rel) > 2.35619449f) ? 1.0f : 0.0f;
+            float o9 = (rel < -0.78539816f && rel >= -2.35619449f) ? 1.0f : 0.0f;
+
+            // Zero-spill coalesced 2-layer MLP evaluation purely in registers!
+            float a0 = b2_0;
+            float a1 = b2_1;
+            for (uint j = 0; j < H; ++j) {
+              float pre = params_t[(10 * H + j) * P + p]
+                        + o0 * params_t[(0 * H + j) * P + p]
+                        + o1 * params_t[(1 * H + j) * P + p]
+                        + o2 * params_t[(2 * H + j) * P + p]
+                        + o3 * params_t[(3 * H + j) * P + p]
+                        + o4 * params_t[(4 * H + j) * P + p]
+                        + o5 * params_t[(5 * H + j) * P + p]
+                        + o6 * params_t[(6 * H + j) * P + p]
+                        + o7 * params_t[(7 * H + j) * P + p]
+                        + o8 * params_t[(8 * H + j) * P + p]
+                        + o9 * params_t[(9 * H + j) * P + p];
+              float h = metal::fast::tanh(pre);
+              a0 += h * params_t[(11 * H + 2 * j + 0) * P + p];
+              a1 += h * params_t[(11 * H + 2 * j + 1) * P + p];
+            }
+
+            float v = 0.005f + 0.009f * metal::fast::tanh(a0);
+            float om = 0.14f * metal::fast::tanh(a1);
+            heading += om;
+            if (heading > PI) heading -= 2.0f * PI;
+            if (heading < -PI) heading += 2.0f * PI;
+            float nx = x + v * metal::fast::cos(heading);
+            float ny = y + v * metal::fast::sin(heading);
+            for (int iter = 0; iter < 2; ++iter) {
+              for (uint w = 0; w < W; ++w) {
+                float x1 = tg_w[w * 4 + 0], y1 = tg_w[w * 4 + 1];
+                float x2 = tg_w[w * 4 + 2], y2 = tg_w[w * 4 + 3];
+                float sx = x2 - x1, sy = y2 - y1;
+                float len2 = sx * sx + sy * sy + 1e-12f;
+                float u = metal::clamp(((nx - x1) * sx + (ny - y1) * sy) / len2, 0.0f, 1.0f);
+                float cx = x1 + u * sx, cy = y1 + u * sy;
+                float px = nx - cx, py = ny - cy;
+                float d2 = px * px + py * py;
+                if (d2 < rob_r2) {
+                  float d = metal::sqrt(d2 + 1e-12f);
+                  float push = rob_r - d;
+                  nx += (px / d) * push;
+                  ny += (py / d) * push;
+                }
+              }
+            }
+            x = metal::clamp(nx, rob_r, 1.0f - rob_r);
+            y = metal::clamp(ny, rob_r, 1.0f - rob_r);
+            float gd2 = (gx - x) * (gx - x) + (gy - y) * (gy - y);
+            if (gd2 <= goal_r * goal_r) {
+              reached = true;
+              goal_step = t + 1;
+              break;
+            }
+          }
+          float final_d = metal::sqrt((gx - x) * (gx - x) + (gy - y) * (gy - y));
+          float fit = 1.0f - final_d / start_d;
+          if (reached) {
+            fit += 1.0f + 0.5f * (1.0f - float(goal_step) / float(max_steps));
+          }
+          fitness_out[p] = fit;
+          final_xy[p * 2 + 0] = x;
+          final_xy[p * 2 + 1] = y;
+        )");
+
+    int H = layer_sizes[1];
+    auto params_t = mx::contiguous(mx::transpose(mx::astype(params, mx::float32)));
+    auto meta = mx::array({P, W, H, max_steps}, mx::int32);
+    int tg = kernels::pick_threadgroup_x(P);
+    int grid_x = ((P + tg - 1) / tg) * tg;
+    auto outs = fast_kernel(
+        {params_t, walls, meta, fparams},
+        {{P}, {P, 2}},
+        {mx::float32, mx::float32},
+        {grid_x, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::default_device());
+    return {outs[0], outs[1]};
+  }
+
   static const auto kernel = mx::fast::metal_kernel(
       "mane_maze_robot_mlp_t",
       {"params", "walls", "layer_meta", "meta", "fparams"},
@@ -538,8 +701,8 @@ std::pair<mx::array, mx::array> metal_maze_rollout_mlp(
           float obs[10];
           for (int r = 0; r < 6; ++r) {
             float ang = heading + ray_ang[r];
-            float dx = metal::cos(ang);
-            float dy = metal::sin(ang);
+            float dx = metal::fast::cos(ang);
+            float dy = metal::fast::sin(ang);
             float best_t = s_range;
             for (uint w = 0; w < W; ++w) {
               float x1 = walls[w * 4 + 0], y1 = walls[w * 4 + 1];
@@ -563,13 +726,13 @@ std::pair<mx::array, mx::array> metal_maze_rollout_mlp(
           obs[8] = (metal::abs(rel) > 2.35619449f) ? 1.0f : 0.0f;
           obs[9] = (rel < -0.78539816f && rel >= -2.35619449f) ? 1.0f : 0.0f;
       )") + kMslMlpEvalFn + R"(
-          float v = 0.005f + 0.009f * metal::tanh(buf_a[0]);
-          float om = 0.14f * metal::tanh(buf_a[1]);
+          float v = 0.005f + 0.009f * metal::fast::tanh(buf_a[0]);
+          float om = 0.14f * metal::fast::tanh(buf_a[1]);
           heading += om;
           if (heading > PI) heading -= 2.0f * PI;
           if (heading < -PI) heading += 2.0f * PI;
-          float nx = x + v * metal::cos(heading);
-          float ny = y + v * metal::sin(heading);
+          float nx = x + v * metal::fast::cos(heading);
+          float ny = y + v * metal::fast::sin(heading);
           for (int iter = 0; iter < 2; ++iter) {
             for (uint w = 0; w < W; ++w) {
               float x1 = walls[w * 4 + 0], y1 = walls[w * 4 + 1];
@@ -607,17 +770,10 @@ std::pair<mx::array, mx::array> metal_maze_rollout_mlp(
         final_xy[p * 2 + 1] = y;
       )");
 
-  int P = params.shape(0);
-  int W = walls.shape(0);
-  int stride = params.shape(1);
   int bucket = pick_mlp_width_bucket(layer_sizes);
   auto lm_vec = pack_layer_meta(layer_sizes);
   auto layer_meta = mx::array(lm_vec.data(), {6}, mx::int32);
   auto meta = mx::array({P, W, stride, max_steps}, mx::int32);
-  auto fparams = mx::array(
-      {maze.start_x, maze.start_y, maze.start_heading, maze.goal_x, maze.goal_y,
-       maze.goal_radius, maze.robot_radius, maze.sensor_range},
-      mx::float32);
   int tg = kernels::pick_threadgroup_x(P);
   auto outs = kernel(
       {mx::contiguous(mx::astype(params, mx::float32)), walls, layer_meta, meta, fparams},
@@ -764,7 +920,7 @@ std::pair<mx::array, mx::array> metal_maze_rollout_neat(
 }
 
 static const char* kMslWalkerPhysicsStep = R"(
-  float u0 = metal::tanh(a0), u1 = metal::tanh(a1), u2 = metal::tanh(a2), u3 = metal::tanh(a3);
+  float u0 = metal::fast::tanh(a0), u1 = metal::fast::tanh(a1), u2 = metal::fast::tanh(a2), u3 = metal::fast::tanh(a3);
   float tau_hip0 = 32.0f * u0, tau_hip1 = 32.0f * u2;
   float tau_knee0 = 24.0f * u1, tau_knee1 = 24.0f * u3;
   float prev_x = wx;
@@ -776,7 +932,7 @@ static const char* kMslWalkerPhysicsStep = R"(
   const float kg = 550.0f, cg = 28.0f, mu = 1.25f, cf = 55.0f, dj = 0.85f;
 
   for (int sub = 0; sub < 8; ++sub) {
-    float ct = metal::cos(wth), st = metal::sin(wth);
+    float ct = metal::fast::cos(wth), st = metal::fast::sin(wth);
     float Fx = -0.25f * wvx;
     float Fy = -M * G - 0.25f * wvy;
     float Tau_t = -0.6f * wom - (tau_hip0 + tau_hip1);
@@ -795,11 +951,11 @@ static const char* kMslWalkerPhysicsStep = R"(
       float hx = wx + sign * Lt * ct;
       float hy = wy + sign * Lt * st;
       float aa = wth - HALF_PI + ph;
-      float kx = hx + L1 * metal::cos(aa);
-      float ky = hy + L1 * metal::sin(aa);
+      float kx = hx + L1 * metal::fast::cos(aa);
+      float ky = hy + L1 * metal::fast::sin(aa);
       float bb = aa + ps;
-      float fxp = kx + L2 * metal::cos(bb);
-      float fyp = ky + L2 * metal::sin(bb);
+      float fxp = kx + L2 * metal::fast::cos(bb);
+      float fyp = ky + L2 * metal::fast::sin(bb);
 
       float tp_add = 0.0f, ts_add = 0.0f;
       if (fyp < 0.0f) {
@@ -867,6 +1023,95 @@ mx::array metal_walker_rollout_mlp(
     const mx::array& init_noise,
     int num_episodes,
     int max_steps) {
+  int P = params.shape(0);
+  int stride = params.shape(1);
+  int total = kernels::checked_total_threads(P, num_episodes, 1, "planar_walker_rollout_mlp");
+
+  // Coalesced zero-spill fast path for 2-layer [16, H, 4] MLPs (p = tid % P for 32-lane coalescing!)
+  if (layer_sizes.size() == 3) {
+    static const auto fast_kernel = mx::fast::metal_kernel(
+        "mane_planar_walker_mlp2_coal",
+        {"params_t", "init_noise", "meta"},
+        {"ep_returns"},
+        std::string(R"(
+          uint tid = thread_position_in_grid.x;
+          uint P = uint(meta[0]), E = uint(meta[1]), H = uint(meta[2]);
+          int max_steps = meta[3];
+          if (tid >= P * E) return;
+          uint p = tid % P;
+          uint e = tid / P;
+
+          uint nb = e * 6;
+          float wx = 0.0f, wy = 0.78f + init_noise[nb + 0];
+          float wth = init_noise[nb + 1];
+          float wvx = 0.0f, wvy = 0.0f, wom = 0.0f;
+          float phi0 = 0.15f + init_noise[nb + 2], phi1 = -0.15f + init_noise[nb + 3];
+          float psi0 = -0.35f + init_noise[nb + 4], psi1 = -0.35f + init_noise[nb + 5];
+          float dphi0 = 0.0f, dphi1 = 0.0f, dpsi0 = 0.0f, dpsi1 = 0.0f;
+          float c0 = 0.0f, c1 = 0.0f, ret = 0.0f;
+
+          const float b2_0 = params_t[(21 * H + 0) * P + p];
+          const float b2_1 = params_t[(21 * H + 1) * P + p];
+          const float b2_2 = params_t[(21 * H + 2) * P + p];
+          const float b2_3 = params_t[(21 * H + 3) * P + p];
+
+          for (int t = 0; t < max_steps; ++t) {
+            float o0 = wy - 0.75f, o1 = metal::fast::sin(wth), o2 = metal::fast::cos(wth);
+            float o3 = metal::clamp(wvx * 0.2f, -3.0f, 3.0f);
+            float o4 = metal::clamp(wvy * 0.2f, -3.0f, 3.0f);
+            float o5 = metal::clamp(wom * 0.2f, -3.0f, 3.0f);
+            float o6 = phi0, o7 = metal::clamp(dphi0 * 0.1f, -3.0f, 3.0f);
+            float o8 = psi0, o9 = metal::clamp(dpsi0 * 0.1f, -3.0f, 3.0f), o10 = c0;
+            float o11 = phi1, o12 = metal::clamp(dphi1 * 0.1f, -3.0f, 3.0f);
+            float o13 = psi1, o14 = metal::clamp(dpsi1 * 0.1f, -3.0f, 3.0f), o15 = c1;
+
+            float a0 = b2_0, a1 = b2_1, a2 = b2_2, a3 = b2_3;
+            for (uint j = 0; j < H; ++j) {
+              float pre = params_t[(16 * H + j) * P + p]
+                        + o0 * params_t[(0 * H + j) * P + p]
+                        + o1 * params_t[(1 * H + j) * P + p]
+                        + o2 * params_t[(2 * H + j) * P + p]
+                        + o3 * params_t[(3 * H + j) * P + p]
+                        + o4 * params_t[(4 * H + j) * P + p]
+                        + o5 * params_t[(5 * H + j) * P + p]
+                        + o6 * params_t[(6 * H + j) * P + p]
+                        + o7 * params_t[(7 * H + j) * P + p]
+                        + o8 * params_t[(8 * H + j) * P + p]
+                        + o9 * params_t[(9 * H + j) * P + p]
+                        + o10 * params_t[(10 * H + j) * P + p]
+                        + o11 * params_t[(11 * H + j) * P + p]
+                        + o12 * params_t[(12 * H + j) * P + p]
+                        + o13 * params_t[(13 * H + j) * P + p]
+                        + o14 * params_t[(14 * H + j) * P + p]
+                        + o15 * params_t[(15 * H + j) * P + p];
+              float h = metal::fast::tanh(pre);
+              uint w2b = 17 * H + 4 * j;
+              a0 += h * params_t[(w2b + 0) * P + p];
+              a1 += h * params_t[(w2b + 1) * P + p];
+              a2 += h * params_t[(w2b + 2) * P + p];
+              a3 += h * params_t[(w2b + 3) * P + p];
+            }
+        )") + kMslWalkerPhysicsStep + R"(
+          }
+          ep_returns[p * E + e] = ret;
+        )");
+
+    int H = layer_sizes[1];
+    auto params_t = mx::contiguous(mx::transpose(mx::astype(params, mx::float32)));
+    auto meta = mx::array({P, num_episodes, H, max_steps}, mx::int32);
+    int tg = kernels::pick_threadgroup_x(total);
+    return fast_kernel(
+        {params_t, init_noise, meta},
+        {{P, num_episodes}},
+        {mx::float32},
+        {total, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::default_device())[0];
+  }
+
   static const auto kernel = mx::fast::metal_kernel(
       "mane_planar_walker_mlp_t",
       {"params", "init_noise", "layer_meta", "meta"},
@@ -891,7 +1136,7 @@ mx::array metal_walker_rollout_mlp(
 
         for (int t = 0; t < max_steps; ++t) {
           float obs[16];
-          obs[0] = wy - 0.75f; obs[1] = metal::sin(wth); obs[2] = metal::cos(wth);
+          obs[0] = wy - 0.75f; obs[1] = metal::fast::sin(wth); obs[2] = metal::fast::cos(wth);
           obs[3] = metal::clamp(wvx * 0.2f, -3.0f, 3.0f);
           obs[4] = metal::clamp(wvy * 0.2f, -3.0f, 3.0f);
           obs[5] = metal::clamp(wom * 0.2f, -3.0f, 3.0f);
@@ -906,9 +1151,6 @@ mx::array metal_walker_rollout_mlp(
         ep_returns[tid] = ret;
       )");
 
-  int P = params.shape(0);
-  int stride = params.shape(1);
-  int total = kernels::checked_total_threads(P, num_episodes, 1, "planar_walker_rollout_mlp");
   int bucket = pick_mlp_width_bucket(layer_sizes);
   auto lm_vec = pack_layer_meta(layer_sizes);
   auto layer_meta = mx::array(lm_vec.data(), {6}, mx::int32);
@@ -999,6 +1241,118 @@ mx::array metal_octopus_rollout_mlp(
     int num_segments,
     int num_episodes,
     int max_steps) {
+  int P = params.shape(0);
+  int stride = params.shape(1);
+  int total = kernels::checked_total_threads(P, num_episodes, 1, "octopus_arm_rollout_mlp");
+
+  // Coalesced zero-spill fast path for 2-layer [2*N+4, H, N] MLPs (p = tid % P for 32-lane coalescing!)
+  if (layer_sizes.size() == 3) {
+    static const auto fast_kernel = mx::fast::metal_kernel(
+        "mane_octopus_arm_mlp2_coal",
+        {"params_t", "targets", "meta"},
+        {"ep_returns"},
+        R"(
+          uint tid = thread_position_in_grid.x;
+          uint P = uint(meta[0]), E = uint(meta[1]), N = uint(meta[2]), H = uint(meta[3]);
+          int max_steps = meta[4];
+          if (tid >= P * E) return;
+          uint p = tid % P;
+          uint e = tid / P;
+
+          float tx = targets[e * 2 + 0];
+          float ty = targets[e * 2 + 1];
+          float seg_len = 1.0f / float(N);
+          uint d_in = 2 * N + 4;
+          uint b1_off = d_in * H;
+          uint w2_off = b1_off + H;
+          uint b2_off = w2_off + H * N;
+
+          float q[16];
+          float dq[16];
+          float b2[16];
+          for (uint i = 0; i < N; ++i) {
+            q[i] = 0.0f;
+            dq[i] = 0.0f;
+            b2[i] = params_t[(b2_off + i) * P + p];
+          }
+
+          float sum_dist = 0.0f, sum_u2 = 0.0f, hold_steps = 0.0f, final_dist = 0.0f;
+
+          for (int t = 0; t < max_steps; ++t) {
+            float px = 0.0f, py = 0.0f, ang = 0.0f;
+            for (uint i = 0; i < N; ++i) {
+              ang += q[i];
+              px += seg_len * metal::fast::cos(ang);
+              py += seg_len * metal::fast::sin(ang);
+            }
+            float act_out[16];
+            for (uint i = 0; i < N; ++i) act_out[i] = b2[i];
+
+            float dx_t = tx - px, dy_t = ty - py;
+            for (uint j = 0; j < H; ++j) {
+              float pre = params_t[(b1_off + j) * P + p]
+                        + px * params_t[((2 * N + 0) * H + j) * P + p]
+                        + py * params_t[((2 * N + 1) * H + j) * P + p]
+                        + dx_t * params_t[((2 * N + 2) * H + j) * P + p]
+                        + dy_t * params_t[((2 * N + 3) * H + j) * P + p];
+              for (uint i = 0; i < N; ++i) {
+                pre += q[i] * params_t[(i * H + j) * P + p];
+                pre += metal::clamp(dq[i] * 0.2f, -3.0f, 3.0f) * params_t[((N + i) * H + j) * P + p];
+              }
+              float h = metal::fast::tanh(pre);
+              uint w2b = w2_off + j * N;
+              for (uint i = 0; i < N; ++i) {
+                act_out[i] += h * params_t[(w2b + i) * P + p];
+              }
+            }
+
+            float step_u2 = 0.0f;
+            for (uint i = 0; i < N; ++i) {
+              float ui = metal::fast::tanh(act_out[i]);
+              step_u2 += ui * ui;
+              float m_eff = 0.25f + 0.75f * (1.0f - float(i) / float(N));
+              float inv_m = 1.0f / m_eff;
+              float torque = 4.5f * ui;
+              for (int sub = 0; sub < 2; ++sub) {
+                float ddq = (torque - 2.4f * dq[i] - 0.35f * q[i]) * inv_m;
+                dq[i] = metal::clamp(dq[i] + 0.025f * ddq, -12.0f, 12.0f);
+                q[i] += 0.025f * dq[i];
+                if (q[i] > 1.25f) { q[i] = 1.25f; if (dq[i] > 0.0f) dq[i] = 0.0f; }
+                if (q[i] < -1.25f) { q[i] = -1.25f; if (dq[i] < 0.0f) dq[i] = 0.0f; }
+              }
+            }
+            float nx = 0.0f, ny = 0.0f, nang = 0.0f;
+            for (uint i = 0; i < N; ++i) {
+              nang += q[i];
+              nx += seg_len * metal::fast::cos(nang);
+              ny += seg_len * metal::fast::sin(nang);
+            }
+            float d = metal::sqrt((tx - nx) * (tx - nx) + (ty - ny) * (ty - ny));
+            sum_dist += d;
+            sum_u2 += step_u2 / float(N);
+            if (d < 0.07f) hold_steps += 1.0f;
+            final_dist = d;
+          }
+          float inv_T = 1.0f / float(max_steps);
+          ep_returns[p * E + e] = -sum_dist * inv_T - 2.0f * final_dist + 2.0f * (hold_steps * inv_T) - 0.005f * (sum_u2 * inv_T);
+        )");
+
+    int H = layer_sizes[1];
+    auto params_t = mx::contiguous(mx::transpose(mx::astype(params, mx::float32)));
+    auto meta = mx::array({P, num_episodes, num_segments, H, max_steps}, mx::int32);
+    int tg = kernels::pick_threadgroup_x(total);
+    return fast_kernel(
+        {params_t, targets, meta},
+        {{P, num_episodes}},
+        {mx::float32},
+        {total, 1, 1},
+        {tg, 1, 1},
+        {},
+        std::nullopt,
+        false,
+        mx::default_device())[0];
+  }
+
   static const auto kernel = mx::fast::metal_kernel(
       "mane_octopus_arm_mlp_t",
       {"params", "targets", "layer_meta", "meta"},
@@ -1026,8 +1380,8 @@ mx::array metal_octopus_rollout_mlp(
           float px = 0.0f, py = 0.0f, ang = 0.0f;
           for (uint i = 0; i < N; ++i) {
             ang += q[i];
-            px += seg_len * metal::cos(ang);
-            py += seg_len * metal::sin(ang);
+            px += seg_len * metal::fast::cos(ang);
+            py += seg_len * metal::fast::sin(ang);
           }
           float obs[36];
           for (uint i = 0; i < N; ++i) obs[i] = q[i];
@@ -1039,7 +1393,7 @@ mx::array metal_octopus_rollout_mlp(
       )") + kMslMlpEvalFn + R"(
           float step_u2 = 0.0f;
           for (uint i = 0; i < N; ++i) {
-            float ui = metal::tanh(buf_a[i]);
+            float ui = metal::fast::tanh(buf_a[i]);
             step_u2 += ui * ui;
             float m_eff = 0.25f + 0.75f * (1.0f - float(i) / float(N));
             float torque = 4.5f * ui;
@@ -1054,8 +1408,8 @@ mx::array metal_octopus_rollout_mlp(
           float nx = 0.0f, ny = 0.0f, nang = 0.0f;
           for (uint i = 0; i < N; ++i) {
             nang += q[i];
-            nx += seg_len * metal::cos(nang);
-            ny += seg_len * metal::sin(nang);
+            nx += seg_len * metal::fast::cos(nang);
+            ny += seg_len * metal::fast::sin(nang);
           }
           float d = metal::sqrt((tx - nx) * (tx - nx) + (ty - ny) * (ty - ny));
           sum_dist += d;
@@ -1067,9 +1421,6 @@ mx::array metal_octopus_rollout_mlp(
         ep_returns[tid] = -sum_dist * inv_T - 2.0f * final_dist + 2.0f * (hold_steps * inv_T) - 0.005f * (sum_u2 * inv_T);
       )");
 
-  int P = params.shape(0);
-  int stride = params.shape(1);
-  int total = kernels::checked_total_threads(P, num_episodes, 1, "octopus_arm_rollout_mlp");
   int bucket = pick_mlp_width_bucket(layer_sizes);
   auto lm_vec = pack_layer_meta(layer_sizes);
   auto layer_meta = mx::array(lm_vec.data(), {6}, mx::int32);

@@ -257,33 +257,11 @@ mx::array map_elites_assign_cells(
   auto desc_c = mx::contiguous(mx::astype(descriptors, mx::float32));
   if (config.mode == MapElitesMode::CVT) {
     auto cent_c = mx::contiguous(state.centroids);
-    if (kernels::is_gpu_active()) {
-      return cvt_assign_metal(desc_c, cent_c);
-    }
-    mx::eval({desc_c, cent_c});
-    int C = cent_c.shape(0);
-    const float* dp = desc_c.data<float>();
-    const float* cp = cent_c.data<float>();
-    std::vector<int32_t> cells(static_cast<size_t>(B), 0);
-    for (int b = 0; b < B; ++b) {
-      const float* qb = dp + static_cast<size_t>(b * D);
-      int best_c = 0;
-      float best_d2 = 1e30f;
-      for (int c = 0; c < C; ++c) {
-        const float* cc = cp + static_cast<size_t>(c * D);
-        float d2 = 0.0f;
-        for (int d = 0; d < D; ++d) {
-          float diff = qb[d] - cc[d];
-          d2 += diff * diff;
-        }
-        if (d2 < best_d2) {
-          best_d2 = d2;
-          best_c = c;
-        }
-      }
-      cells[static_cast<size_t>(b)] = best_c;
-    }
-    return mx::array(cells.data(), {B}, mx::int32);
+    // Vectorized GEMM nearest-centroid assignment: argmin_c (||c||^2 - 2 * q . c)
+    // Saturates Metal GPU SIMD / Apple AMX BLAS without a serial per-query scan.
+    auto c_sq = mx::sum(mx::square(cent_c), 1);  // (C,)
+    auto score = c_sq - mx::array(2.0f, mx::float32) * mx::matmul(desc_c, mx::transpose(cent_c));
+    return mx::astype(mx::argmin(score, 1), mx::int32);
   }
 
   // Grid mode: O(1) row-major cell indexing with [bd_min, bd_max] clamping
@@ -325,86 +303,110 @@ std::pair<mx::array, MapElitesState> map_elites_ask(
   FastRng rng(next.rng_state);
   int B = config.batch_size;
   int N = config.num_dims;
-  std::vector<float> out(static_cast<size_t>(B * N));
   next.last_parent_cells.assign(static_cast<size_t>(B), -1);
 
-  auto clamp_bound = [&](float v) {
-    if (std::isfinite(config.min_bound) && v < config.min_bound) v = config.min_bound;
-    if (std::isfinite(config.max_bound) && v > config.max_bound) v = config.max_bound;
-    return v;
+  auto clamp_mx = [&](mx::array x) -> mx::array {
+    if (std::isfinite(config.min_bound)) x = mx::maximum(x, mx::array(config.min_bound, mx::float32));
+    if (std::isfinite(config.max_bound)) x = mx::minimum(x, mx::array(config.max_bound, mx::float32));
+    return x;
   };
 
+  auto key = mx::random::key(rng.next_u64());
   if (state.generation < config.init_batches || state.num_filled == 0) {
     bool finite_box = std::isfinite(config.min_bound) && std::isfinite(config.max_bound);
-    for (int i = 0; i < B * N; ++i) {
-      float v = finite_box
-                    ? (config.min_bound + rng.uniform() * (config.max_bound - config.min_bound))
-                    : (config.init_mean + config.init_sigma * rng.normal());
-      out[static_cast<size_t>(i)] = clamp_bound(v);
-    }
+    mx::array sols = finite_box
+                         ? mx::random::uniform(config.min_bound, config.max_bound, {B, N}, mx::float32, key)
+                         : (mx::array(config.init_mean, mx::float32) +
+                            mx::array(config.init_sigma, mx::float32) *
+                                mx::random::normal({B, N}, mx::float32, 0.0f, 1.0f, key));
     next.rng_state = rng.s;
-    return {mx::array(out.data(), {B, N}, mx::float32), std::move(next)};
+    return {clamp_mx(sols), std::move(next)};
   }
 
-  auto ep_c = mx::contiguous(state.elite_params);
+  // Only inspect lightweight 1D occupancy (+ optional curiosity), NEVER copying (C, N) elite_params to CPU!
   auto occ_c = mx::contiguous(state.occupied);
-  auto cur_c = mx::contiguous(state.curiosity);
-  mx::eval({ep_c, occ_c, cur_c});
-  const float* ep = ep_c.data<float>();
-  const bool* occ = occ_c.data<bool>();
-  const float* cur = cur_c.data<float>();
+  if (config.use_curiosity) {
+    auto cur_c = mx::contiguous(state.curiosity);
+    mx::eval({occ_c, cur_c});
+    const bool* occ = occ_c.data<bool>();
+    const float* cur = cur_c.data<float>();
+    std::vector<int> filled_ids;
+    filled_ids.reserve(static_cast<size_t>(state.num_filled));
+    for (int c = 0; c < state.num_cells; ++c) {
+      if (occ[c]) filled_ids.push_back(c);
+    }
+    int F_cnt = static_cast<int>(filled_ids.size());
+    std::vector<float> cdf;
+    if (F_cnt > 1) {
+      cdf.resize(static_cast<size_t>(F_cnt));
+      float min_c = cur[filled_ids[0]];
+      for (int c : filled_ids) min_c = std::min(min_c, cur[c]);
+      float shift = (min_c < 0.0f) ? (-min_c + 1.0f) : 1.0f;
+      float running = 0.0f;
+      for (int i = 0; i < F_cnt; ++i) {
+        running += cur[filled_ids[static_cast<size_t>(i)]] + shift;
+        cdf[static_cast<size_t>(i)] = running;
+      }
+      float inv = 1.0f / std::max(1e-8f, running);
+      for (float& v : cdf) v *= inv;
+      cdf.back() = 1.0f;
+    }
+    auto sample_elite = [&]() -> int {
+      if (!cdf.empty()) {
+        float u = rng.uniform();
+        auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+        int pos = static_cast<int>(std::min<ptrdiff_t>(it - cdf.begin(), F_cnt - 1));
+        return filled_ids[static_cast<size_t>(pos)];
+      }
+      return filled_ids[static_cast<size_t>(rng.randint(F_cnt))];
+    };
+    std::vector<int32_t> c1_idx(static_cast<size_t>(B));
+    std::vector<int32_t> c2_idx(static_cast<size_t>(B));
+    for (int b = 0; b < B; ++b) {
+      int c1 = sample_elite();
+      int c2 = (F_cnt > 1) ? sample_elite() : c1;
+      next.last_parent_cells[static_cast<size_t>(b)] = c1;
+      c1_idx[static_cast<size_t>(b)] = c1;
+      c2_idx[static_cast<size_t>(b)] = c2;
+    }
+    auto p1 = mx::take(state.elite_params, mx::array(c1_idx.data(), {B}, mx::int32), 0);
+    auto p2 = mx::take(state.elite_params, mx::array(c2_idx.data(), {B}, mx::int32), 0);
+    auto ks = mx::random::split(key);
+    auto z_iso = mx::random::normal({B, N}, mx::float32, 0.0f, config.iso_sigma, ks.first);
+    auto z_line = mx::random::normal({B, 1}, mx::float32, 0.0f, config.line_sigma, ks.second);
+    auto sols = clamp_mx(p1 + z_iso + z_line * (p2 - p1));
+    next.rng_state = rng.s;
+    return {sols, std::move(next)};
+  }
 
+  mx::eval(occ_c);
+  const bool* occ = occ_c.data<bool>();
   std::vector<int> filled_ids;
   filled_ids.reserve(static_cast<size_t>(state.num_filled));
   for (int c = 0; c < state.num_cells; ++c) {
     if (occ[c]) filled_ids.push_back(c);
   }
   int F_cnt = static_cast<int>(filled_ids.size());
-
-  // Optional curiosity-proportionate parent selection (Cully & Demiris, 2018)
-  std::vector<float> cdf;
-  if (config.use_curiosity && F_cnt > 1) {
-    cdf.resize(static_cast<size_t>(F_cnt));
-    float min_c = cur[filled_ids[0]];
-    for (int c : filled_ids) min_c = std::min(min_c, cur[c]);
-    float shift = (min_c < 0.0f) ? (-min_c + 1.0f) : 1.0f;
-    float running = 0.0f;
-    for (int i = 0; i < F_cnt; ++i) {
-      running += cur[filled_ids[static_cast<size_t>(i)]] + shift;
-      cdf[static_cast<size_t>(i)] = running;
-    }
-    float inv = 1.0f / std::max(1e-8f, running);
-    for (float& v : cdf) v *= inv;
-    cdf.back() = 1.0f;
-  }
-
-  auto sample_elite_cell = [&]() -> int {
-    if (!cdf.empty()) {
-      float u = rng.uniform();
-      auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
-      int pos = static_cast<int>(std::min<ptrdiff_t>(it - cdf.begin(), F_cnt - 1));
-      return filled_ids[static_cast<size_t>(pos)];
-    }
-    return filled_ids[static_cast<size_t>(rng.randint(F_cnt))];
-  };
-
-  // Iso+LineDD directional variation (Vassiliades & Mouret, 2018)
+  std::vector<int32_t> c1_idx(static_cast<size_t>(B));
+  std::vector<int32_t> c2_idx(static_cast<size_t>(B));
   for (int b = 0; b < B; ++b) {
-    int c1 = sample_elite_cell();
-    int c2 = (F_cnt > 1) ? sample_elite_cell() : c1;
+    int c1 = filled_ids[static_cast<size_t>(rng.randint(F_cnt))];
+    int c2 = (F_cnt > 1) ? filled_ids[static_cast<size_t>(rng.randint(F_cnt))] : c1;
     next.last_parent_cells[static_cast<size_t>(b)] = c1;
-    const float* p1 = ep + static_cast<size_t>(c1 * N);
-    const float* p2 = ep + static_cast<size_t>(c2 * N);
-    float line_z = config.line_sigma * rng.normal();
-    float* dst = out.data() + static_cast<size_t>(b * N);
-    for (int d = 0; d < N; ++d) {
-      float v = p1[d] + config.iso_sigma * rng.normal() + line_z * (p2[d] - p1[d]);
-      dst[d] = clamp_bound(v);
-    }
+    c1_idx[static_cast<size_t>(b)] = c1;
+    c2_idx[static_cast<size_t>(b)] = c2;
   }
+
+  // Vectorized Iso+LineDD directly on device (zero host copy of (C, N) elite_params!)
+  auto p1 = mx::take(state.elite_params, mx::array(c1_idx.data(), {B}, mx::int32), 0);
+  auto p2 = mx::take(state.elite_params, mx::array(c2_idx.data(), {B}, mx::int32), 0);
+  auto ks = mx::random::split(key);
+  auto z_iso = mx::random::normal({B, N}, mx::float32, 0.0f, config.iso_sigma, ks.first);
+  auto z_line = mx::random::normal({B, 1}, mx::float32, 0.0f, config.line_sigma, ks.second);
+  auto sols = clamp_mx(p1 + z_iso + z_line * (p2 - p1));
 
   next.rng_state = rng.s;
-  return {mx::array(out.data(), {B, N}, mx::float32), std::move(next)};
+  return {sols, std::move(next)};
 }
 
 MapElitesInsertResult map_elites_insert_detailed(
@@ -433,30 +435,23 @@ MapElitesInsertResult map_elites_insert_detailed(
   auto fit_c = mx::contiguous(mx::reshape(mx::astype(fitness, mx::float32), {B}));
   auto cells_mx = map_elites_assign_cells(desc_c, state, config);
 
-  auto ep_c = mx::contiguous(state.elite_params);
-  auto ed_c = mx::contiguous(state.elite_descriptors);
+  // Only evaluate lightweight 1D metadata (C floats) + batch fitness/cells — NEVER copy (C, N) elite_params!
   auto ef_c = mx::contiguous(state.elite_fitness);
   auto occ_c = mx::contiguous(state.occupied);
   auto cur_c = mx::contiguous(state.curiosity);
   auto thr_c = mx::contiguous(state.thresholds);
-  mx::eval({sol_c, desc_c, fit_c, cells_mx, ep_c, ed_c, ef_c, occ_c, cur_c, thr_c});
+  mx::eval({fit_c, cells_mx, ef_c, occ_c, cur_c, thr_c});
 
-  const float* sp = sol_c.data<float>();
-  const float* dp = desc_c.data<float>();
   const float* fp = fit_c.data<float>();
   const int32_t* cp = cells_mx.data<int32_t>();
 
-  std::vector<float> ep_buf(ep_c.data<float>(), ep_c.data<float>() + static_cast<size_t>(C * N));
-  std::vector<float> ed_buf(ed_c.data<float>(), ed_c.data<float>() + static_cast<size_t>(C * D));
   std::vector<float> ef_buf(ef_c.data<float>(), ef_c.data<float>() + static_cast<size_t>(C));
   std::vector<uint8_t> occ_buf(static_cast<size_t>(C), 0);
   const bool* occ_raw = occ_c.data<bool>();
   for (int c = 0; c < C; ++c) occ_buf[static_cast<size_t>(c)] = occ_raw[c] ? 1 : 0;
   std::vector<float> cur_buf(cur_c.data<float>(), cur_c.data<float>() + static_cast<size_t>(C));
   std::vector<float> thr_buf(thr_c.data<float>(), thr_c.data<float>() + static_cast<size_t>(C));
-  // Snapshot pre-batch thresholds & occupancy for exact batch MAP-Annealing deltas
   std::vector<float> pre_thr = thr_buf;
-  std::vector<float> pre_ef = ef_buf;
   std::vector<uint8_t> pre_occ = occ_buf;
 
   std::vector<uint8_t> inserted(static_cast<size_t>(B), 0);
@@ -464,7 +459,6 @@ MapElitesInsertResult map_elites_insert_detailed(
   std::vector<float> delta(static_cast<size_t>(B), 0.0f);
 
   bool annealing = (config.archive_lr < 1.0f);
-  // Per-cell batch annealing accumulators (Fontaine & Nikolaidis 2023 Eq. 5)
   std::vector<int> anneal_cnt(static_cast<size_t>(C), 0);
   std::vector<double> anneal_sum(static_cast<size_t>(C), 0.0);
 
@@ -477,6 +471,12 @@ MapElitesInsertResult map_elites_insert_detailed(
     return fa > fb;
   });
 
+  std::vector<int32_t> win_cells;
+  std::vector<int32_t> win_batch;
+  win_cells.reserve(static_cast<size_t>(B));
+  win_batch.reserve(static_cast<size_t>(B));
+  int best_b_idx = -1;
+
   bool has_parents = static_cast<int>(state.last_parent_cells.size()) == B;
   for (int b : order) {
     int c = cp[b];
@@ -488,7 +488,6 @@ MapElitesInsertResult map_elites_insert_detailed(
       bool was_occ_now = occ_buf[static_cast<size_t>(c)] != 0;
 
       if (annealing) {
-        // CMA-MAE soft acceptance: accepted if f > pre_batch threshold t_c
         float tc = pre_thr[static_cast<size_t>(c)];
         float tc_eff = std::isfinite(tc) ? tc : -1e30f;
         if (fv > tc_eff) {
@@ -499,11 +498,10 @@ MapElitesInsertResult map_elites_insert_detailed(
         }
       }
 
-      // Strict elitism for actual archive elite storage (always monotonic!)
       if (!was_occ_now || fv > ef_buf[static_cast<size_t>(c)]) {
         float prev_f = ef_buf[static_cast<size_t>(c)];
-        std::copy_n(sp + static_cast<size_t>(b * N), N, ep_buf.data() + static_cast<size_t>(c * N));
-        std::copy_n(dp + static_cast<size_t>(b * D), D, ed_buf.data() + static_cast<size_t>(c * D));
+        win_cells.push_back(c);
+        win_batch.push_back(b);
         ef_buf[static_cast<size_t>(c)] = fv;
         occ_buf[static_cast<size_t>(c)] = 1;
         inserted[static_cast<size_t>(b)] = 1;
@@ -521,8 +519,7 @@ MapElitesInsertResult map_elites_insert_detailed(
         }
         if (fv > state.best_fitness) {
           state.best_fitness = fv;
-          state.best_params = mx::array(sp + static_cast<size_t>(b * N), {N}, mx::float32);
-          state.best_descriptor = mx::array(dp + static_cast<size_t>(b * D), {D}, mx::float32);
+          best_b_idx = b;
         }
       }
     }
@@ -534,8 +531,21 @@ MapElitesInsertResult map_elites_insert_detailed(
     }
   }
 
-  // Exact batch MAP-Annealing threshold update (Fontaine & Nikolaidis 2023 Eq. 5):
-  //   t_c <- (1 - alpha)^v * t_c + (1 - (1 - alpha)^v) * mean_f
+  // Sparse zero-copy scatter ONLY for the K winning cells (eliminates copying C x N archive!)
+  if (!win_cells.empty()) {
+    int K = static_cast<int>(win_cells.size());
+    auto c_idx = mx::array(win_cells.data(), {K}, mx::int32);
+    auto b_idx = mx::array(win_batch.data(), {K}, mx::int32);
+    auto upd_p = mx::expand_dims(mx::take(sol_c, b_idx, 0), 1);   // (K, 1, N)
+    auto upd_d = mx::expand_dims(mx::take(desc_c, b_idx, 0), 1);  // (K, 1, D)
+    state.elite_params = mx::scatter(state.elite_params, c_idx, upd_p, 0);
+    state.elite_descriptors = mx::scatter(state.elite_descriptors, c_idx, upd_d, 0);
+  }
+  if (best_b_idx >= 0) {
+    state.best_params = mx::squeeze(mx::slice(sol_c, {best_b_idx, 0}, {best_b_idx + 1, N}), 0);
+    state.best_descriptor = mx::squeeze(mx::slice(desc_c, {best_b_idx, 0}, {best_b_idx + 1, D}), 0);
+  }
+
   if (annealing) {
     double alpha = static_cast<double>(config.archive_lr);
     for (int c = 0; c < C; ++c) {
@@ -554,7 +564,6 @@ MapElitesInsertResult map_elites_insert_detailed(
     }
   }
 
-  // Recompute exact coverage & QD-score
   double qd = 0.0;
   int filled = 0;
   for (int c = 0; c < C; ++c) {
@@ -568,8 +577,6 @@ MapElitesInsertResult map_elites_insert_detailed(
   state.qd_score = static_cast<float>(qd);
   state.generation += 1;
 
-  state.elite_params = mx::array(ep_buf.data(), {C, N}, mx::float32);
-  state.elite_descriptors = mx::array(ed_buf.data(), {C, D}, mx::float32);
   state.elite_fitness = mx::array(ef_buf.data(), {C}, mx::float32);
   state.occupied = mx::astype(mx::array(occ_buf.data(), {C}, mx::uint8), mx::bool_);
   state.curiosity = mx::array(cur_buf.data(), {C}, mx::float32);

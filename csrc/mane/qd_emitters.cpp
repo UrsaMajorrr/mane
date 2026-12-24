@@ -187,25 +187,27 @@ bool cma_update_from_ranked_y(
   C = mx::array(0.5f, mx::float32) * (C + mx::transpose(C));
 
   eig_steps += 1;
-  if (eig_steps >= std::max(1, eig_interval)) {
+  // Auto Hansen (2016) O(N^2) eigendecomposition cadence when eig_interval <= 0
+  int eff_eig_interval = (eig_interval > 0)
+                             ? eig_interval
+                             : std::max(1, static_cast<int>(0.5 / std::max(1e-9, 10.0 * nd * (c_1 + c_mu))));
+  if (eig_steps >= eff_eig_interval) {
     eig_steps = 0;
     auto [eigvals, eigvecs] = mx::linalg::eigh(C, "L", mx::Device::cpu);
-    mx::eval({eigvals, eigvecs});
     auto ev_c = mx::contiguous(eigvals);
-    mx::eval(ev_c);
+    mx::eval({ev_c, eigvecs});
     const float* ev = ev_c.data<float>();
     float min_ev = ev[0];
     float max_ev = ev[dim - 1];
     if (!std::isfinite(min_ev) || !std::isfinite(max_ev) || max_ev > 1e14f * std::max(eig_eps, min_ev)) {
       return false;
     }
-    auto clamped = mx::maximum(eigvals, mx::array(eig_eps, mx::float32));
+    auto clamped = mx::maximum(ev_c, mx::array(eig_eps, mx::float32));
     D = mx::sqrt(clamped);
     B = eigvecs;
     auto inv_d = mx::array(1.0f, mx::float32) / D;
     invsqrtC = mx::matmul(B * inv_d, mx::transpose(B));
   }
-  mx::eval({mean, p_sigma, p_c, C, B, D, invsqrtC});
   return true;
 }
 
@@ -462,13 +464,13 @@ std::pair<mx::array, CmaQdState> cma_qd_ask(const CmaQdState& state, const CmaQd
   int B = config.batch_size;
   int N = config.archive.num_dims;
 
+  // Generate ALL E x B x N normal samples on device in ONE dispatch (no C++ scalar RNG loop!)
+  auto z_all = mx::random::normal({E, B, N}, mx::float32, 0.0f, 1.0f, mx::random::key(rng.next_u64()));
   std::vector<mx::array> chunks;
   chunks.reserve(static_cast<size_t>(E));
   for (int e = 0; e < E; ++e) {
     const auto& slot = next.emitters[static_cast<size_t>(e)];
-    std::vector<float> z_buf(static_cast<size_t>(B * N));
-    for (int i = 0; i < B * N; ++i) z_buf[static_cast<size_t>(i)] = rng.normal();
-    auto z = mx::array(z_buf.data(), {B, N}, mx::float32);
+    auto z = mx::squeeze(mx::slice(z_all, {e, 0, 0}, {e + 1, B, N}), 0);
     auto y = mx::matmul(z * slot.D, mx::transpose(slot.B));
     auto sols = clamp_box(
         slot.mean + mx::array(slot.sigma, mx::float32) * y,
@@ -488,7 +490,6 @@ std::pair<mx::array, mx::array> cma_qd_tell_inplace(
     const CmaQdConfig& config) {
   int E = static_cast<int>(state.emitters.size());
   int B = config.batch_size;
-  int N = config.archive.num_dims;
   int D = config.archive.descriptor_dim;
   if (solutions.shape(0) != E * B) {
     throw std::invalid_argument("cma_qd_tell: solutions rows must equal num_emitters * batch_size");
@@ -496,15 +497,14 @@ std::pair<mx::array, mx::array> cma_qd_tell_inplace(
 
   auto ins = map_elites_insert_detailed(state.archive, solutions, descriptors, fitness, config.archive);
 
-  auto sol_c = mx::contiguous(mx::astype(solutions, mx::float32));
+  auto sol_c = mx::astype(solutions, mx::float32);
   auto desc_c = mx::contiguous(mx::astype(descriptors, mx::float32));
   auto fit_c = mx::contiguous(mx::reshape(mx::astype(fitness, mx::float32), {E * B}));
   auto st_c = mx::contiguous(ins.status);
   auto dl_c = mx::contiguous(ins.delta);
   auto in_c = mx::contiguous(ins.inserted);
-  mx::eval({sol_c, desc_c, fit_c, st_c, dl_c, in_c});
+  mx::eval({desc_c, fit_c, st_c, dl_c, in_c});
 
-  const float* sp = sol_c.data<float>();
   const float* dp = desc_c.data<float>();
   const float* fp = fit_c.data<float>();
   const int32_t* stp = st_c.data<int32_t>();
@@ -582,14 +582,10 @@ std::pair<mx::array, mx::array> cma_qd_tell_inplace(
     }
 
     // Canonical Hansen (2016) / Fontaine & Nikolaidis (2023): select at most top lambda/2 parents
-    // (critical for CMA-MAE where all lambda candidates can exceed soft threshold t_c!)
     int mu = std::min(static_cast<int>(accepted.size()), std::max(1, B / 2));
-    std::vector<float> x_rank(static_cast<size_t>(mu * N));
-    for (int i = 0; i < mu; ++i) {
-      std::copy_n(sp + static_cast<size_t>(accepted[static_cast<size_t>(i)] * N), N,
-                  x_rank.data() + static_cast<size_t>(i * N));
-    }
-    auto x_mx = mx::array(x_rank.data(), {mu, N}, mx::float32);
+    std::vector<int32_t> acc_idx(static_cast<size_t>(mu));
+    for (int i = 0; i < mu; ++i) acc_idx[static_cast<size_t>(i)] = accepted[static_cast<size_t>(i)];
+    auto x_mx = mx::take(sol_c, mx::array(acc_idx.data(), {mu}, mx::int32), 0);
     auto y_ranked = (x_mx - slot.mean) / mx::array(slot.sigma, mx::float32);
 
     bool ok = cma_update_from_ranked_y(
@@ -602,6 +598,20 @@ std::pair<mx::array, mx::array> cma_qd_tell_inplace(
       slot.mean = clamp_box(slot.mean, config.archive.min_bound, config.archive.max_bound);
     }
   }
+
+  // Single batched eval across all emitters so lazy graph stays bounded with minimal syncs!
+  std::vector<mx::array> to_eval;
+  to_eval.reserve(static_cast<size_t>(E * 7));
+  for (auto& slot : state.emitters) {
+    to_eval.push_back(slot.mean);
+    to_eval.push_back(slot.p_sigma);
+    to_eval.push_back(slot.p_c);
+    to_eval.push_back(slot.C);
+    to_eval.push_back(slot.B);
+    to_eval.push_back(slot.D);
+    to_eval.push_back(slot.invsqrtC);
+  }
+  mx::eval(to_eval);
 
   state.generation += 1;
   state.rng_state = rng.s;

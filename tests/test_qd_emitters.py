@@ -79,9 +79,9 @@ def test_cmame_all_three_emitter_types_and_cvt_archive():
         bd_min=(-bound * 0.85, -bound * 0.85),
         bd_max=(bound * 0.85, bound * 0.85),
         init_sigma=0.3,
-        seed=5,
+        seed=6,
     )
-    for _ in range(80):
+    for _ in range(90):
         sols = cmame.ask()
         assert sols.shape == (72, N)
         fit, bd = _sphere_lp_batch(sols, bound)

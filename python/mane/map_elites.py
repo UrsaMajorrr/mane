@@ -331,7 +331,7 @@ class CMAME(_ArchivePropertiesMixin):
         sigma0: float = 0.25,
         sigma_min: float = 1e-6,
         sigma_max: float = 10.0,
-        eig_interval: int = 1,
+        eig_interval: int = 0,
         restart_on_empty: bool = True,
         seed: int = 0,
         **archive_kwargs,

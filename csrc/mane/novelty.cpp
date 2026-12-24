@@ -84,10 +84,9 @@ struct KnnQuad {
   mx::array nn_arch_dist;
 };
 
-// Single-dispatch fused Metal k-NN novelty, NSLC local-competition, AND nearest-archive-neighbor kernel:
-//   Each thread i in [0, P) scans all M = P + A reference descriptors (skipping j == i),
-//   maintains a register-resident sorted top-k list of (dist2, ref_fit), AND tracks the closest
-//   archive point (j >= P) for zero-overhead NSLC local niche replacement.
+// High-throughput vectorized k-NN novelty, NSLC local-competition, AND nearest-archive-neighbor:
+//   Uses a single tiled BLAS/Metal GEMM (`pop_desc @ ref_desc^T`) + `mx::argpartition` to saturate
+//   Apple Silicon's SIMD matrix units (GPU) and AMX (CPU), instead of launching only P serial threads.
 KnnQuad compute_knn_quad(
     const mx::array& pop_desc,
     const mx::array& ref_desc,
@@ -97,174 +96,55 @@ KnnQuad compute_knn_quad(
     bool has_fitness) {
   int P = pop_desc.shape(0);
   int M = ref_desc.shape(0);
-  int D = pop_desc.shape(1);
-
-  if (kernels::is_gpu_active()) {
-    static const auto kernel = mx::fast::metal_kernel(
-        "mane_fused_novelty_knn_v2_t",
-        {"pop_desc", "ref_desc", "pop_fit", "ref_fit", "meta"},
-        {"novelty_out", "lc_out", "nn_arch_idx", "nn_arch_dist"},
-        R"(
-          uint i = thread_position_in_grid.x;
-          uint P = uint(meta[0]);
-          uint M = uint(meta[1]);
-          uint D = uint(meta[2]);
-          int K = meta[3];
-          int use_fit = meta[4];
-          if (i >= P) return;
-
-          int k_eff = min(K, int(M) - 1);
-          if (k_eff <= 0) {
-            novelty_out[i] = 0.0f;
-            lc_out[i] = 0.0f;
-            nn_arch_idx[i] = -1;
-            nn_arch_dist[i] = 1e30f;
-            return;
-          }
-
-          float top_d2[MAX_K];
-          float top_f[MAX_K];
-          for (int r = 0; r < k_eff; ++r) {
-            top_d2[r] = 1e30f;
-            top_f[r] = 0.0f;
-          }
-          int best_a = -1;
-          float best_a_d2 = 1e30f;
-
-          device const float* qi = pop_desc + i * D;
-          for (uint j = 0; j < M; ++j) {
-            if (j == i) continue;
-            device const float* rj = ref_desc + j * D;
-            float d2 = 0.0f;
-            for (uint d = 0; d < D; ++d) {
-              float diff = qi[d] - rj[d];
-              d2 += diff * diff;
-            }
-            if (j >= P && d2 < best_a_d2) {
-              best_a_d2 = d2;
-              best_a = int(j - P);
-            }
-            if (d2 < top_d2[k_eff - 1]) {
-              float fj = (use_fit != 0) ? ref_fit[j] : 0.0f;
-              int pos = k_eff - 1;
-              while (pos > 0 && d2 < top_d2[pos - 1]) {
-                top_d2[pos] = top_d2[pos - 1];
-                top_f[pos] = top_f[pos - 1];
-                --pos;
-              }
-              top_d2[pos] = d2;
-              top_f[pos] = fj;
-            }
-          }
-
-          float sum_d = 0.0f;
-          float wins = 0.0f;
-          float fi = (use_fit != 0) ? pop_fit[i] : 0.0f;
-          bool fi_ok = (use_fit != 0) && metal::isfinite(fi);
-          for (int r = 0; r < k_eff; ++r) {
-            sum_d += metal::sqrt(metal::max(0.0f, top_d2[r]));
-            if (fi_ok && (!metal::isfinite(top_f[r]) || fi > top_f[r])) {
-              wins += 1.0f;
-            }
-          }
-          float inv_k = 1.0f / float(k_eff);
-          novelty_out[i] = sum_d * inv_k;
-          lc_out[i] = (use_fit != 0) ? (wins * inv_k) : 0.0f;
-          nn_arch_idx[i] = best_a;
-          nn_arch_dist[i] = (best_a >= 0) ? metal::sqrt(metal::max(0.0f, best_a_d2)) : 1e30f;
-        )");
-
-    int bucket = pick_k_bucket(k);
-    auto meta = mx::array({P, M, D, k, has_fitness ? 1 : 0}, mx::int32);
-    int tg = kernels::pick_threadgroup_x(P);
-    auto outs = kernel(
-        {pop_desc, ref_desc, pop_fit, ref_fit, meta},
-        {{P}, {P}, {P}, {P}},
-        {mx::float32, mx::float32, mx::int32, mx::float32},
-        {P, 1, 1},
-        {tg, 1, 1},
-        {{"MAX_K", bucket}},
-        std::nullopt,
-        false,
-        mx::default_device());
-    return {outs[0], outs[1], outs[2], outs[3]};
-  }
-
-  // Exact CPU fallback mirroring Metal k-NN kernel
-  mx::eval({pop_desc, ref_desc, pop_fit, ref_fit});
   int k_eff = std::min(k, M - 1);
-  std::vector<float> nov_out(static_cast<size_t>(P), 0.0f);
-  std::vector<float> lc_out(static_cast<size_t>(P), 0.0f);
-  std::vector<int32_t> nn_idx(static_cast<size_t>(P), -1);
-  std::vector<float> nn_dist(static_cast<size_t>(P), 1e30f);
   if (k_eff <= 0) {
     return {
-        mx::array(nov_out.data(), {P}, mx::float32),
-        mx::array(lc_out.data(), {P}, mx::float32),
-        mx::array(nn_idx.data(), {P}, mx::int32),
-        mx::array(nn_dist.data(), {P}, mx::float32)};
+        mx::zeros({P}, mx::float32),
+        mx::zeros({P}, mx::float32),
+        mx::full({P}, -1, mx::int32),
+        mx::full({P}, 1e30f, mx::float32)};
   }
 
-  const float* pd = pop_desc.data<float>();
-  const float* rd = ref_desc.data<float>();
-  const float* pf = pop_fit.data<float>();
-  const float* rf = ref_fit.data<float>();
+  // Pairwise squared Euclidean distances (P, M) via one tiled GEMM
+  auto pop_sq = mx::sum(mx::square(pop_desc), 1, true);  // (P, 1)
+  auto ref_sq = mx::sum(mx::square(ref_desc), 1);        // (M,)
+  auto d2 = mx::maximum(
+      mx::array(0.0f, mx::float32),
+      pop_sq + ref_sq - mx::array(2.0f, mx::float32) * mx::matmul(pop_desc, mx::transpose(ref_desc)));
 
-  float top_d2[64];
-  float top_f[64];
+  // Mask self-distance diagonal j == i to +1e30f
+  auto d2_pop = mx::slice(d2, {0, 0}, {P, P});
+  auto eye = mx::eye(P, mx::bool_);
+  auto inf_val = mx::array(1e30f, mx::float32);
+  auto d2_pop_masked = mx::where(eye, inf_val, d2_pop);
 
-  for (int i = 0; i < P; ++i) {
-    for (int r = 0; r < k_eff; ++r) {
-      top_d2[r] = 1e30f;
-      top_f[r] = 0.0f;
-    }
-    int best_a = -1;
-    float best_a_d2 = 1e30f;
-    const float* qi = pd + static_cast<size_t>(i * D);
-    for (int j = 0; j < M; ++j) {
-      if (j == i) continue;
-      const float* rj = rd + static_cast<size_t>(j * D);
-      float d2 = 0.0f;
-      for (int d = 0; d < D; ++d) {
-        float diff = qi[d] - rj[d];
-        d2 += diff * diff;
-      }
-      if (j >= P && d2 < best_a_d2) {
-        best_a_d2 = d2;
-        best_a = j - P;
-      }
-      if (d2 < top_d2[k_eff - 1]) {
-        float fj = has_fitness ? rf[j] : 0.0f;
-        int pos = k_eff - 1;
-        while (pos > 0 && d2 < top_d2[pos - 1]) {
-          top_d2[pos] = top_d2[pos - 1];
-          top_f[pos] = top_f[pos - 1];
-          --pos;
-        }
-        top_d2[pos] = d2;
-        top_f[pos] = fj;
-      }
-    }
-    float sum_d = 0.0f;
-    float wins = 0.0f;
-    float fi = has_fitness ? pf[i] : 0.0f;
-    bool fi_ok = has_fitness && std::isfinite(fi);
-    for (int r = 0; r < k_eff; ++r) {
-      sum_d += std::sqrt(std::max(0.0f, top_d2[r]));
-      if (fi_ok && (!std::isfinite(top_f[r]) || fi > top_f[r])) wins += 1.0f;
-    }
-    float inv_k = 1.0f / static_cast<float>(k_eff);
-    nov_out[static_cast<size_t>(i)] = sum_d * inv_k;
-    lc_out[static_cast<size_t>(i)] = has_fitness ? (wins * inv_k) : 0.0f;
-    nn_idx[static_cast<size_t>(i)] = best_a;
-    nn_dist[static_cast<size_t>(i)] = (best_a >= 0) ? std::sqrt(std::max(0.0f, best_a_d2)) : 1e30f;
+  mx::array d2_masked = d2_pop_masked;
+  mx::array nn_arch_idx = mx::full({P}, -1, mx::int32);
+  mx::array nn_arch_dist = mx::full({P}, 1e30f, mx::float32);
+  if (M > P) {
+    auto d2_arch = mx::slice(d2, {0, P}, {P, M});
+    nn_arch_idx = mx::astype(mx::argmin(d2_arch, 1), mx::int32);
+    nn_arch_dist = mx::sqrt(mx::min(d2_arch, 1));
+    d2_masked = mx::concatenate({d2_pop_masked, d2_arch}, 1);
   }
 
-  return {
-      mx::array(nov_out.data(), {P}, mx::float32),
-      mx::array(lc_out.data(), {P}, mx::float32),
-      mx::array(nn_idx.data(), {P}, mx::int32),
-      mx::array(nn_dist.data(), {P}, mx::float32)};
+  // Exact top-k_eff smallest distances via O(M) parallel argpartition
+  auto part_idx = mx::argpartition(d2_masked, k_eff, 1);
+  auto top_idx = mx::slice(part_idx, {0, 0}, {P, k_eff});
+  auto top_d2 = mx::take_along_axis(d2_masked, top_idx, 1);
+  auto novelty = mx::mean(mx::sqrt(top_d2), 1);
+
+  mx::array lc = mx::zeros({P}, mx::float32);
+  if (has_fitness) {
+    auto top_f = mx::take(ref_fit, top_idx, 0);               // (P, k_eff)
+    auto fi = mx::expand_dims(pop_fit, 1);                    // (P, 1)
+    auto fi_ok = mx::isfinite(fi);
+    auto rf_bad = mx::logical_not(mx::isfinite(top_f));
+    auto wins = mx::logical_and(fi_ok, mx::logical_or(rf_bad, mx::greater(fi, top_f)));
+    lc = mx::mean(mx::astype(wins, mx::float32), 1);
+  }
+
+  return {novelty, lc, nn_arch_idx, nn_arch_dist};
 }
 
 struct Nsga2Result {

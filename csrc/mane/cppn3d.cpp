@@ -276,11 +276,17 @@ Mesh3D cppn_extract_mesh(const mx::array& volume, float iso_level, float scale) 
   }
   float fill_ratio = static_cast<float>(inside_cnt) / static_cast<float>(D * H * W);
 
-  // Deduplicate interpolated edge vertices by ordered pair of padded grid vertex indices
-  std::map<std::pair<int32_t, int32_t>, int32_t> edge_vert;
+  // O(1) flat Kuhn-edge lookup table (7 positive edge directions per padded grid vertex):
+  //   Every edge in the Kuhn 6-tetrahedra cube decomposition has delta in {1, PW, PW+1, PWP, PWP+1, PWP+PW, PWP+PW+1}.
+  //   Eliminates all std::map heap allocations & O(log N) tree traversals!
+  int32_t plane_stride = PH * PW;
+  std::vector<int32_t> edge_lut(static_cast<size_t>(PD * PH * PW) * 7, -1);
   std::vector<float> verts;
   std::vector<float> vcols;
   std::vector<int32_t> faces;
+  verts.reserve(static_cast<size_t>(D * H * W));
+  vcols.reserve(static_cast<size_t>(D * H * W));
+  faces.reserve(static_cast<size_t>(D * H * W * 2));
 
   auto grid_pos = [&](int z, int y, int x) -> std::array<float, 3> {
     // Map padded indices [1..W] -> [-scale, +scale]
@@ -292,9 +298,19 @@ Mesh3D cppn_extract_mesh(const mx::array& volume, float iso_level, float scale) 
 
   auto get_edge_vertex = [&](int32_t id_a, const std::array<float, 3>& pa,
                              int32_t id_b, const std::array<float, 3>& pb) -> int32_t {
-    auto key = (id_a < id_b) ? std::make_pair(id_a, id_b) : std::make_pair(id_b, id_a);
-    auto it = edge_vert.find(key);
-    if (it != edge_vert.end()) return it->second;
+    int32_t lo = (id_a < id_b) ? id_a : id_b;
+    int32_t diff = (id_a < id_b) ? (id_b - id_a) : (id_a - id_b);
+    int slot = 0;
+    if (diff == 1) slot = 0;
+    else if (diff == PW) slot = 1;
+    else if (diff == PW + 1) slot = 2;
+    else if (diff == plane_stride) slot = 3;
+    else if (diff == plane_stride + 1) slot = 4;
+    else if (diff == plane_stride + PW) slot = 5;
+    else slot = 6;
+
+    int32_t& cached = edge_lut[static_cast<size_t>(lo) * 7 + static_cast<size_t>(slot)];
+    if (cached >= 0) return cached;
 
     float da = dens[static_cast<size_t>(id_a)] - iso_level;
     float db = dens[static_cast<size_t>(id_b)] - iso_level;
@@ -308,7 +324,7 @@ Mesh3D cppn_extract_mesh(const mx::array& volume, float iso_level, float scale) 
     vcols.push_back(col_r[static_cast<size_t>(id_a)] + t * (col_r[static_cast<size_t>(id_b)] - col_r[static_cast<size_t>(id_a)]));
     vcols.push_back(col_g[static_cast<size_t>(id_a)] + t * (col_g[static_cast<size_t>(id_b)] - col_g[static_cast<size_t>(id_a)]));
     vcols.push_back(col_b[static_cast<size_t>(id_a)] + t * (col_b[static_cast<size_t>(id_b)] - col_b[static_cast<size_t>(id_a)]));
-    edge_vert.emplace(key, vid);
+    cached = vid;
     return vid;
   };
 
