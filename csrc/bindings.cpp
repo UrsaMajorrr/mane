@@ -20,6 +20,7 @@
 #include "mane/cppn3d.hpp"
 #include "mane/nca.hpp"
 #include "mane/ndp.hpp"
+#include "mane/poet.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1675,4 +1676,82 @@ NB_MODULE(_core, m) {
       nb::arg("obs"),
       nb::arg("config"),
       nb::arg("reward") = nb::none());
+
+  // --------------------------------------------------------------------------
+  // POET & Enhanced POET (Wang et al. 2019 GECCO; Wang et al. 2020 ICML)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::PoetTerrainParams>(m, "PoetTerrainParams")
+      .def(nb::init<>())
+      .def_rw("roughness", &mane::PoetTerrainParams::roughness)
+      .def_rw("stump_height", &mane::PoetTerrainParams::stump_height)
+      .def_rw("stump_spacing", &mane::PoetTerrainParams::stump_spacing)
+      .def_rw("pit_width", &mane::PoetTerrainParams::pit_width)
+      .def_rw("stair_height", &mane::PoetTerrainParams::stair_height)
+      .def_rw("terrain_seed", &mane::PoetTerrainParams::terrain_seed);
+
+  nb::class_<mane::PoetTerrainField>(m, "PoetTerrainField")
+      .def_ro("heights", &mane::PoetTerrainField::heights)
+      .def_ro("pit_mask", &mane::PoetTerrainField::pit_mask)
+      .def_ro("dx", &mane::PoetTerrainField::dx)
+      .def_ro("x_start", &mane::PoetTerrainField::x_start)
+      .def_ro("course_len", &mane::PoetTerrainField::course_len);
+
+  nb::class_<mane::PoetWalkerTrajectory>(m, "PoetWalkerTrajectory")
+      .def_ro("torso_xyth", &mane::PoetWalkerTrajectory::torso_xyth)
+      .def_ro("keypoints", &mane::PoetWalkerTrajectory::keypoints)
+      .def_ro("contacts", &mane::PoetWalkerTrajectory::contacts)
+      .def_ro("rewards", &mane::PoetWalkerTrajectory::rewards)
+      .def_ro("total_return", &mane::PoetWalkerTrajectory::total_return)
+      .def_ro("distance_x", &mane::PoetWalkerTrajectory::distance_x)
+      .def_ro("steps", &mane::PoetWalkerTrajectory::steps)
+      .def_ro("fell", &mane::PoetWalkerTrajectory::fell);
+
+  m.def(
+      "poet_build_direct_terrain",
+      &mane::poet_build_direct_terrain,
+      nb::arg("params"),
+      nb::arg("num_samples") = 220,
+      nb::arg("dx") = 0.25f,
+      nb::arg("x_start") = -2.0f,
+      nb::arg("course_len") = 40.0f);
+  m.def(
+      "poet_build_cppn_terrain",
+      &mane::poet_build_cppn_terrain,
+      nb::arg("cppn_genome"),
+      nb::arg("cppn_config"),
+      nb::arg("difficulty_scale") = 1.0f,
+      nb::arg("pit_threshold") = 0.78f,
+      nb::arg("num_samples") = 220,
+      nb::arg("dx") = 0.25f,
+      nb::arg("x_start") = -2.0f,
+      nb::arg("course_len") = 40.0f);
+  m.def(
+      "poet_walker_rollout_mlp",
+      &mane::poet_walker_rollout_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("terrain"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 2,
+      nb::arg("max_steps") = 400);
+  m.def(
+      "poet_walker_record_mlp",
+      &mane::poet_walker_record_mlp,
+      nb::arg("params"),
+      nb::arg("layer_sizes"),
+      nb::arg("terrain"),
+      nb::arg("rng_key"),
+      nb::arg("max_steps") = 400);
+  m.def(
+      "poet_pata_ec_descriptors",
+      &mane::poet_pata_ec_descriptors,
+      nb::arg("score_matrix"),
+      nb::arg("mc_lower"),
+      nb::arg("mc_upper"));
+  m.def(
+      "poet_knn_novelty",
+      &mane::poet_knn_novelty,
+      nb::arg("candidate_vecs"),
+      nb::arg("archive_vecs"),
+      nb::arg("k") = 5);
 }

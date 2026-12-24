@@ -18,6 +18,9 @@ viz = [
     "numpy>=1.26",
     "pillow>=10.0",
 ]
+poet = [
+    "gymnasium[box2d]>=1.0",
+]
 dev = [
     "pytest>=8.0",
     "nanobind>=2.0",

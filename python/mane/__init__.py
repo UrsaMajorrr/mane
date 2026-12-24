@@ -16,6 +16,8 @@ from mane.ndp import GCA, LifelongNDP, NDP
 from mane.neat import NEAT
 from mane.novelty import NSLC, NoveltyArchive, NoveltySearch
 from mane.policy import Policy
+from mane.poet import EnhancedPOET, POET, PoetEnv, PoetNiche
+from mane.poet_gym import BipedalWalkerPOET, GymPoetEnv, PoetGymConfig
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.rtneat import RtNEAT, RtNeatArena
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
@@ -24,6 +26,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "BipedalWalkerPOET",
     "CANEAT",
     "CartPole",
     "CMAES",
@@ -36,8 +39,10 @@ __all__ = [
     "DCTEncoder",
     "DIP",
     "DPPN",
+    "EnhancedPOET",
     "ESHyperNEAT",
     "GCA",
+    "GymPoetEnv",
     "HyperNCA",
     "HyperNEAT",
     "HyperNetwork",
@@ -58,6 +63,10 @@ __all__ = [
     "OctopusArm",
     "OpenAIES",
     "PlanarWalker",
+    "POET",
+    "PoetEnv",
+    "PoetGymConfig",
+    "PoetNiche",
     "Policy",
     "RtNEAT",
     "RtNeatArena",

@@ -4119,6 +4119,282 @@ def animate_ndp_family(
         plt.close(fig)
 
 
+def animate_poet_showcase(
+    poet_traj: Any,
+    poet_terrain: Any,
+    poet_title: str,
+    epoet_traj: Any,
+    epoet_terrain: Any,
+    epoet_title: str,
+    poet_history: list[dict[str, Any]],
+    epoet_history: list[dict[str, Any]],
+    pata_ec_scores: np.ndarray,
+    output_path: str | Path,
+    *,
+    title: str = "MANE POET (2019) & Enhanced POET (2020) — Open-Ended Terrain & Walker Coevolution",
+    fps: int = 16,
+    dpi: int = 115,
+) -> Path:
+    """Render a 4-panel POET vs Enhanced POET animation with live articulated walkers crossing invented terrains."""
+    plt, animation, _, np = _require_viz_deps()
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    violet = "#a78bfa"
+
+    def _unpack_traj(tr):
+        return (
+            np.asarray(tr.torso_xyth, dtype=np.float32),
+            np.asarray(tr.keypoints, dtype=np.float32),
+            np.asarray(tr.contacts, dtype=np.float32),
+        )
+
+    def _unpack_terr(tf):
+        h = np.asarray(tf.heights, dtype=np.float32)
+        p = np.asarray(tf.pit_mask, dtype=np.float32)
+        xs = float(tf.x_start) + np.arange(len(h), dtype=np.float32) * float(tf.dx)
+        return xs, h, p
+
+    p_xyth, p_kp, p_ct = _unpack_traj(poet_traj)
+    e_xyth, e_kp, e_ct = _unpack_traj(epoet_traj)
+    p_xs, p_h, p_pit = _unpack_terr(poet_terrain)
+    e_xs, e_h, e_pit = _unpack_terr(epoet_terrain)
+
+    max_t = max(len(p_xyth), len(e_xyth))
+    stride = max(1, max_t // 72)
+    step_ids = list(range(0, max_t, stride))
+    if step_ids[-1] != max_t - 1:
+        step_ids.append(max_t - 1)
+    frame_ids = step_ids + [step_ids[-1]] * 10
+
+    p_iters = [h["iteration"] for h in poet_history]
+    p_annecs = [h["annecs"] for h in poet_history]
+    e_iters = [h["iteration"] for h in epoet_history]
+    e_annecs = [h["annecs"] for h in epoet_history]
+    p_comp = [h["max_complexity"] for h in poet_history]
+    e_comp = [h["max_complexity"] for h in epoet_history]
+
+    fig = plt.figure(figsize=(15.4, 8.2), facecolor=bg)
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.35, 1.0], left=0.05, right=0.97, top=0.84, bottom=0.07, wspace=0.18, hspace=0.30)
+    ax_p = fig.add_subplot(gs[0, 0])
+    ax_e = fig.add_subplot(gs[0, 1])
+    ax_an = fig.add_subplot(gs[1, 0])
+    ax_pm = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.96)
+    sub_txt = fig.text(0.5, 0.908, "", ha="center", va="center", color=muted, fontsize=9.6)
+
+    def _draw_walker(ax, xs, h, pit, xyth, kp, ct, ti, accent, ttl):
+        ax.clear()
+        ax.set_facecolor(panel_bg)
+        idx = min(len(xyth) - 1, ti)
+        wx, wy, _ = float(xyth[idx, 0]), float(xyth[idx, 1]), float(xyth[idx, 2])
+        cam_x0, cam_x1 = wx - 2.6, wx + 6.4
+
+        # Draw terrain profile & crimson chasm pit cutouts
+        vis = (xs >= cam_x0 - 0.5) & (xs <= cam_x1 + 0.5)
+        vx, vh, vpit = xs[vis], h[vis], pit[vis]
+        y_floor = float(np.min(vh)) - 1.4 if len(vh) > 0 else -1.5
+        y_top = max(wy + 1.6, (float(np.max(vh)) + 1.9 if len(vh) > 0 else 2.2))
+
+        eff_h = np.where(vpit > 0.5, y_floor - 0.5, vh)
+        ax.fill_between(vx, y_floor - 0.5, eff_h, color="#1e293b", zorder=1)
+        ax.plot(vx, eff_h, color=accent, lw=2.2, zorder=2)
+        # Highlight bottomless pits in glowing coral
+        if np.any(vpit > 0.5):
+            ax.fill_between(vx, y_floor - 0.5, vh, where=(vpit > 0.5), color=coral, alpha=0.22, zorder=1)
+
+        # Articulated torso & 2-link rear/front legs
+        k = kp[idx]
+        hx0, hy0, kx0, ky0, fx0, fy0 = k[0], k[1], k[2], k[3], k[4], k[5]
+        hx1, hy1, kx1, ky1, fx1, fy1 = k[6], k[7], k[8], k[9], k[10], k[11]
+        # Rear leg (cyan) & front leg (gold)
+        ax.plot([hx0, kx0, fx0], [hy0, ky0, fy0], color=cyan, lw=3.0, solid_capstyle="round", zorder=4)
+        ax.plot([hx1, kx1, fx1], [hy1, ky1, fy1], color=gold, lw=3.0, solid_capstyle="round", zorder=5)
+        # Torso beam
+        ax.plot([hx0, hx1], [hy0, hy1], color=fg, lw=5.2, solid_capstyle="round", zorder=6)
+        ax.scatter([wx], [wy], s=55, color=accent, edgecolors=bg, lw=1.0, zorder=7)
+        # Ground contact sparks on active feet
+        if ct[idx, 0] > 0.5:
+            ax.scatter([fx0], [fy0], s=48, color=emerald, zorder=8)
+        if ct[idx, 1] > 0.5:
+            ax.scatter([fx1], [fy1], s=48, color=emerald, zorder=8)
+
+        ax.set_xlim(cam_x0, cam_x1)
+        ax.set_ylim(y_floor, y_top)
+        ax.set_xlabel("Course Distance x (m)", color=muted, fontsize=8.2)
+        ax.set_ylabel("Elevation y (m)", color=muted, fontsize=8.2)
+        ax.set_title(f"{ttl}  |  x = {wx:.1f}m", color=accent, fontsize=9.8, fontweight="bold", pad=6)
+        ax.tick_params(colors=muted, labelsize=7.8)
+        ax.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax.spines.values():
+            sp.set_color(accent); sp.set_linewidth(1.5)
+
+    # Static bottom-right PATA-EC matrix (highlighted subtly with live frame)
+    ax_pm.set_facecolor(panel_bg)
+    im_pm = ax_pm.imshow(pata_ec_scores, cmap="viridis", aspect="auto", interpolation="nearest")
+    ax_pm.set_xlabel("Specialist Agent Index (Active + Archived)", color=muted, fontsize=8.4)
+    ax_pm.set_ylabel("Invented CPPN Terrain Index", color=muted, fontsize=8.4)
+    ax_pm.set_title("Enhanced POET — Cross-Terrain Transfer & PATA-EC Matrix", color=violet, fontsize=9.8, fontweight="bold", pad=6)
+    ax_pm.tick_params(colors=muted, labelsize=7.8)
+    for sp in ax_pm.spines.values():
+        sp.set_color("#334155")
+    cbar = fig.colorbar(im_pm, ax=ax_pm, fraction=0.046, pad=0.03)
+    cbar.ax.tick_params(colors=muted, labelsize=7.5)
+    cbar.set_label("Walker Score", color=muted, fontsize=8.0)
+
+    def _draw(fi: int):
+        frac = fi / float(max(1, max_t - 1))
+        sub_txt.set_text(
+            f"Rollout Step {fi}/{max_t - 1}  •  POET ANNECS={p_annecs[-1]} (Direct)  •  Enhanced POET ANNECS={e_annecs[-1]} (Unbounded CPPN + PATA-EC)"
+        )
+        _draw_walker(ax_p, p_xs, p_h, p_pit, p_xyth, p_kp, p_ct, fi, cyan, poet_title)
+        _draw_walker(ax_e, e_xs, e_h, e_pit, e_xyth, e_kp, e_ct, fi, emerald, epoet_title)
+
+        # Bottom-Left: Live progressing ANNECS & Complexity curves
+        ax_an.clear()
+        ax_an.set_facecolor(panel_bg)
+        pi = max(1, int(round(frac * len(p_iters))))
+        ei = max(1, int(round(frac * len(e_iters))))
+        ax_an.step(p_iters[:pi], p_annecs[:pi], where="post", color=cyan, lw=2.3, label=f"POET (2019) ANNECS ({p_annecs[-1]})")
+        ax_an.step(e_iters[:ei], e_annecs[:ei], where="post", color=emerald, lw=2.5, label=f"Enhanced POET (2020) ANNECS ({e_annecs[-1]})")
+        ax_an.plot(p_iters[:pi], p_comp[:pi], color=cyan, lw=1.3, ls="--", alpha=0.75, label="POET Max Terrain Complexity")
+        ax_an.plot(e_iters[:ei], e_comp[:ei], color=emerald, lw=1.3, ls="--", alpha=0.75, label="Enhanced POET Max Complexity")
+        ax_an.set_xlim(1, max(p_iters[-1], e_iters[-1]))
+        ymax = max(4.0, max(max(p_annecs), max(e_annecs), max(p_comp), max(e_comp)) * 1.25)
+        ax_an.set_ylim(0, ymax)
+        ax_an.set_xlabel("Open-Ended Coevolution Iteration", color=muted, fontsize=8.4)
+        ax_an.set_ylabel("ANNECS / Terrain Complexity", color=muted, fontsize=8.4)
+        ax_an.set_title("Open-Ended Escalation: ANNECS & Terrain Complexity", color=fg, fontsize=9.8, fontweight="bold", pad=6)
+        ax_an.legend(loc="upper left", ncol=2, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        ax_an.tick_params(colors=muted, labelsize=7.8)
+        ax_an.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_an.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def animate_poet_gym_showcase(
+    poet_frames: list[np.ndarray],
+    poet_title: str,
+    epoet_frames: list[np.ndarray],
+    epoet_title: str,
+    poet_history: list[dict[str, Any]],
+    epoet_history: list[dict[str, Any]],
+    pata_ec_scores: np.ndarray,
+    output_path: str | Path,
+    *,
+    title: str = "MANE POET (2019) & Enhanced POET (2020) — Box2D BipedalWalkerHardcore Coevolution",
+    fps: int = 18,
+    dpi: int = 112,
+) -> Path:
+    """Render a 4-panel POET vs Enhanced POET animation using REAL Box2D BipedalWalkerHardcore RGB frames!"""
+    plt, animation, _, np = _require_viz_deps()
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    violet = "#a78bfa"
+
+    max_f = max(len(poet_frames), len(epoet_frames))
+    if max_f == 0:
+        raise ValueError("animate_poet_gym_showcase requires non-empty RGB frame lists")
+    stride = max(1, max_f // 90)
+    step_ids = list(range(0, max_f, stride))
+    if step_ids[-1] != max_f - 1:
+        step_ids.append(max_f - 1)
+    frame_ids = step_ids + [step_ids[-1]] * 10
+
+    p_iters = [h["iteration"] for h in poet_history]
+    p_annecs = [h["annecs"] for h in poet_history]
+    e_iters = [h["iteration"] for h in epoet_history]
+    e_annecs = [h["annecs"] for h in epoet_history]
+    p_comp = [h["max_complexity"] for h in poet_history]
+    e_comp = [h["max_complexity"] for h in epoet_history]
+
+    fig = plt.figure(figsize=(15.2, 8.6), facecolor=bg)
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.55, 1.0], left=0.04, right=0.97, top=0.86, bottom=0.07, wspace=0.14, hspace=0.28)
+    ax_p = fig.add_subplot(gs[0, 0])
+    ax_e = fig.add_subplot(gs[0, 1])
+    ax_an = fig.add_subplot(gs[1, 0])
+    ax_pm = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(title, color=fg, fontsize=13.5, fontweight="bold", y=0.965)
+    sub_txt = fig.text(0.5, 0.918, "", ha="center", va="center", color=muted, fontsize=9.6)
+
+    im_p = ax_p.imshow(poet_frames[0])
+    ax_p.set_xticks([]); ax_p.set_yticks([])
+    ax_p.set_title(poet_title, color=cyan, fontsize=10.2, fontweight="bold", pad=6)
+    for sp in ax_p.spines.values():
+        sp.set_color(cyan); sp.set_linewidth(1.8)
+
+    im_e = ax_e.imshow(epoet_frames[0])
+    ax_e.set_xticks([]); ax_e.set_yticks([])
+    ax_e.set_title(epoet_title, color=emerald, fontsize=10.2, fontweight="bold", pad=6)
+    for sp in ax_e.spines.values():
+        sp.set_color(emerald); sp.set_linewidth(1.8)
+
+    ax_pm.set_facecolor(panel_bg)
+    im_pm = ax_pm.imshow(pata_ec_scores, cmap="viridis", aspect="auto", interpolation="nearest")
+    ax_pm.set_xlabel("Specialist Agent Index (Active + Archived)", color=muted, fontsize=8.4)
+    ax_pm.set_ylabel("Invented CPPN Terrain Index", color=muted, fontsize=8.4)
+    ax_pm.set_title("Enhanced POET — Cross-Terrain Transfer & PATA-EC Matrix", color=violet, fontsize=9.8, fontweight="bold", pad=6)
+    ax_pm.tick_params(colors=muted, labelsize=7.8)
+    for sp in ax_pm.spines.values():
+        sp.set_color("#334155")
+    cbar = fig.colorbar(im_pm, ax=ax_pm, fraction=0.046, pad=0.03)
+    cbar.ax.tick_params(colors=muted, labelsize=7.5)
+    cbar.set_label("Box2D Walker Score", color=muted, fontsize=8.0)
+
+    def _draw(fi: int):
+        frac = fi / float(max(1, max_f - 1))
+        im_p.set_data(poet_frames[min(len(poet_frames) - 1, fi)])
+        im_e.set_data(epoet_frames[min(len(epoet_frames) - 1, fi)])
+        sub_txt.set_text(
+            f"Box2D BipedalWalkerHardcore  •  POET ANNECS={p_annecs[-1]} (Direct Stumps/Pits/Stairs)  •  Enhanced POET ANNECS={e_annecs[-1]} (Unbounded CPPN + PATA-EC)"
+        )
+
+        ax_an.clear()
+        ax_an.set_facecolor(panel_bg)
+        pi = max(1, int(round(frac * len(p_iters))))
+        ei = max(1, int(round(frac * len(e_iters))))
+        ax_an.step(p_iters[:pi], p_annecs[:pi], where="post", color=cyan, lw=2.3, label=f"POET (2019) ANNECS ({p_annecs[-1]})")
+        ax_an.step(e_iters[:ei], e_annecs[:ei], where="post", color=emerald, lw=2.5, label=f"Enhanced POET (2020) ANNECS ({e_annecs[-1]})")
+        ax_an.plot(p_iters[:pi], p_comp[:pi], color=cyan, lw=1.3, ls="--", alpha=0.75, label="POET Max Terrain Complexity")
+        ax_an.plot(e_iters[:ei], e_comp[:ei], color=emerald, lw=1.3, ls="--", alpha=0.75, label="Enhanced POET Max Complexity")
+        ax_an.set_xlim(1, max(p_iters[-1], e_iters[-1]))
+        ymax = max(4.0, max(max(p_annecs), max(e_annecs), max(p_comp), max(e_comp)) * 1.25)
+        ax_an.set_ylim(0, ymax)
+        ax_an.set_xlabel("Open-Ended Coevolution Iteration", color=muted, fontsize=8.4)
+        ax_an.set_ylabel("ANNECS / Terrain Complexity", color=muted, fontsize=8.4)
+        ax_an.set_title("Open-Ended Escalation: ANNECS & Terrain Complexity", color=fg, fontsize=9.8, fontweight="bold", pad=6)
+        ax_an.legend(loc="upper left", ncol=2, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.6)
+        ax_an.tick_params(colors=muted, labelsize=7.8)
+        ax_an.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_an.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -4138,6 +4414,8 @@ __all__ = [
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
     "animate_novelty_search_maze",
+    "animate_poet_gym_showcase",
+    "animate_poet_showcase",
     "animate_qd_illumination",
     "animate_robots_showcase",
     "animate_rtneat_arena",
