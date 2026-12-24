@@ -4395,6 +4395,10 @@ def animate_poet_gym_showcase(
         plt.close(fig)
 
 
+from mane.metalearn_viz import (
+    animate_metalearn_hebbian_and_opt,
+    animate_metalearn_loss_act_pbt,
+)
 from mane.nas_viz import (
     animate_amoebanet_and_multiobjective_nas,
     animate_backprop_neat_and_rnn,
@@ -4421,6 +4425,8 @@ __all__ = [
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",
     "animate_map_elites_lineage",
+    "animate_metalearn_hebbian_and_opt",
+    "animate_metalearn_loss_act_pbt",
     "animate_multiagent_hyperneat_evolution",
     "animate_nca_family",
     "animate_ndp_family",

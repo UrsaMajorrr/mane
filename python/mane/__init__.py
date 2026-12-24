@@ -23,6 +23,18 @@ from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, 
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.interactive3d import InteractiveCPPN3D
 from mane.map_elites import CMAMAE, CMAME, CMAMEGA, MAPElites, MEES
+from mane.metalearn import (
+    EvolvedOptimizer,
+    GLO,
+    GLOLoss,
+    HebbianMetaLearner,
+    MetaLearnedOptimizer,
+    PANGAEA,
+    PBT,
+    PangaeaActivation,
+    TaylorGLO,
+    TaylorGLOLoss,
+)
 from mane.nca import CANEAT, HyperNCA, NCA
 from mane.ndp import GCA, LifelongNDP, NDP
 from mane.neat import NEAT
@@ -57,10 +69,14 @@ __all__ = [
     "DPPN",
     "EnhancedPOET",
     "ESHyperNEAT",
+    "EvolvedOptimizer",
     "EvolvedRecurrentCell",
     "EvolvedSequenceModel",
     "GCA",
+    "GLO",
+    "GLOLoss",
     "GymPoetEnv",
+    "HebbianMetaLearner",
     "HyperNCA",
     "HyperNEAT",
     "HyperNetwork",
@@ -70,6 +86,7 @@ __all__ = [
     "MAPElites",
     "MEES",
     "MazeRobot",
+    "MetaLearnedOptimizer",
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",
     "MultiObjectiveNAS",
@@ -82,6 +99,9 @@ __all__ = [
     "NoveltySearch",
     "OctopusArm",
     "OpenAIES",
+    "PANGAEA",
+    "PBT",
+    "PangaeaActivation",
     "PlanarWalker",
     "POET",
     "PoetEnv",
@@ -96,6 +116,8 @@ __all__ = [
     "SoftOrderMLXModel",
     "Strategy",
     "Substrate",
+    "TaylorGLO",
+    "TaylorGLOLoss",
     "benchmarks",
     "functional",
     "rastrigin",

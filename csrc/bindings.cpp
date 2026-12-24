@@ -22,6 +22,7 @@
 #include "mane/ndp.hpp"
 #include "mane/poet.hpp"
 #include "mane/enas.hpp"
+#include "mane/metalearn.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1999,4 +2000,216 @@ NB_MODULE(_core, m) {
   m.def("mtnas_init", &mane::mtnas_init, nb::arg("config"), nb::arg("seed") = 0);
   m.def("mtnas_ask", &mane::mtnas_ask, nb::arg("state"));
   m.def("mtnas_tell", &mane::mtnas_tell, nb::arg("state"), nb::arg("evaluated_pop"), nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // Chapter 11: Evolutionary Meta-Learning
+  //   GLO (Evolved Loss Trees), PANGAEA (Evolved Parametric Activations),
+  //   PBT + Evolved Augmentation Schedules, Fused Metal Hebbian Plasticity
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::GloOp>(m, "GloOp")
+      .value("TargetY", mane::GloOp::TargetY)
+      .value("PredP", mane::GloOp::PredP)
+      .value("Const", mane::GloOp::Const)
+      .value("Neg", mane::GloOp::Neg)
+      .value("Abs", mane::GloOp::Abs)
+      .value("Log", mane::GloOp::Log)
+      .value("Exp", mane::GloOp::Exp)
+      .value("Square", mane::GloOp::Square)
+      .value("Sqrt", mane::GloOp::Sqrt)
+      .value("Tanh", mane::GloOp::Tanh)
+      .value("Add", mane::GloOp::Add)
+      .value("Sub", mane::GloOp::Sub)
+      .value("Mul", mane::GloOp::Mul)
+      .value("Div", mane::GloOp::Div)
+      .value("Max", mane::GloOp::Max)
+      .value("Min", mane::GloOp::Min);
+
+  nb::class_<mane::GloNode>(m, "GloNode")
+      .def(nb::init<>())
+      .def_rw("op", &mane::GloNode::op)
+      .def_rw("left", &mane::GloNode::left)
+      .def_rw("right", &mane::GloNode::right)
+      .def_rw("const_val", &mane::GloNode::const_val);
+
+  nb::class_<mane::GloGenome>(m, "GloGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::GloGenome::id)
+      .def_rw("parent_id", &mane::GloGenome::parent_id)
+      .def_rw("nodes", &mane::GloGenome::nodes)
+      .def_rw("fitness", &mane::GloGenome::fitness)
+      .def_rw("val_accuracy", &mane::GloGenome::val_accuracy)
+      .def_rw("expr_str", &mane::GloGenome::expr_str);
+
+  nb::class_<mane::GloConfig>(m, "GloConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::GloConfig::popsize)
+      .def_rw("max_depth", &mane::GloConfig::max_depth)
+      .def_rw("tournament_size", &mane::GloConfig::tournament_size)
+      .def_rw("elitism", &mane::GloConfig::elitism)
+      .def_rw("crossover_rate", &mane::GloConfig::crossover_rate)
+      .def_rw("mutate_rate", &mane::GloConfig::mutate_rate);
+
+  nb::class_<mane::GloState>(m, "GloState")
+      .def_ro("population", &mane::GloState::population)
+      .def_ro("best_genome", &mane::GloState::best_genome)
+      .def_ro("best_fitness", &mane::GloState::best_fitness)
+      .def_ro("has_best", &mane::GloState::has_best)
+      .def_ro("generation", &mane::GloState::generation);
+
+  m.def("glo_ce_seed", &mane::glo_ce_seed);
+  m.def("glo_mse_seed", &mane::glo_mse_seed);
+  m.def("glo_baikal_seed", &mane::glo_baikal_seed);
+  m.def("glo_format_expr", &mane::glo_format_expr, nb::arg("genome"));
+  m.def("glo_init", &mane::glo_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("glo_ask", &mane::glo_ask, nb::arg("state"));
+  m.def("glo_tell", &mane::glo_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("val_accuracy"), nb::arg("config"));
+
+  nb::enum_<mane::PangaeaOp>(m, "PangaeaOp")
+      .value("InputX", mane::PangaeaOp::InputX)
+      .value("Neg", mane::PangaeaOp::Neg)
+      .value("Abs", mane::PangaeaOp::Abs)
+      .value("Square", mane::PangaeaOp::Square)
+      .value("ReLU", mane::PangaeaOp::ReLU)
+      .value("Sigmoid", mane::PangaeaOp::Sigmoid)
+      .value("Tanh", mane::PangaeaOp::Tanh)
+      .value("Sin", mane::PangaeaOp::Sin)
+      .value("Softplus", mane::PangaeaOp::Softplus)
+      .value("Swish", mane::PangaeaOp::Swish)
+      .value("ELU", mane::PangaeaOp::ELU)
+      .value("Erf", mane::PangaeaOp::Erf)
+      .value("Add", mane::PangaeaOp::Add)
+      .value("Sub", mane::PangaeaOp::Sub)
+      .value("Mul", mane::PangaeaOp::Mul)
+      .value("Max", mane::PangaeaOp::Max)
+      .value("Min", mane::PangaeaOp::Min);
+
+  nb::class_<mane::PangaeaNode>(m, "PangaeaNode")
+      .def(nb::init<>())
+      .def_rw("op", &mane::PangaeaNode::op)
+      .def_rw("left", &mane::PangaeaNode::left)
+      .def_rw("right", &mane::PangaeaNode::right)
+      .def_rw("param", &mane::PangaeaNode::param);
+
+  nb::class_<mane::PangaeaGenome>(m, "PangaeaGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::PangaeaGenome::id)
+      .def_rw("parent_id", &mane::PangaeaGenome::parent_id)
+      .def_rw("nodes", &mane::PangaeaGenome::nodes)
+      .def_rw("fitness", &mane::PangaeaGenome::fitness)
+      .def_rw("val_accuracy", &mane::PangaeaGenome::val_accuracy)
+      .def_rw("expr_str", &mane::PangaeaGenome::expr_str);
+
+  nb::class_<mane::PangaeaConfig>(m, "PangaeaConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::PangaeaConfig::popsize)
+      .def_rw("max_depth", &mane::PangaeaConfig::max_depth)
+      .def_rw("tournament_size", &mane::PangaeaConfig::tournament_size)
+      .def_rw("elitism", &mane::PangaeaConfig::elitism)
+      .def_rw("mutate_rate", &mane::PangaeaConfig::mutate_rate)
+      .def_rw("crossover_rate", &mane::PangaeaConfig::crossover_rate);
+
+  nb::class_<mane::PangaeaState>(m, "PangaeaState")
+      .def_ro("population", &mane::PangaeaState::population)
+      .def_ro("best_genome", &mane::PangaeaState::best_genome)
+      .def_ro("best_fitness", &mane::PangaeaState::best_fitness)
+      .def_ro("has_best", &mane::PangaeaState::has_best)
+      .def_ro("generation", &mane::PangaeaState::generation);
+
+  m.def("pangaea_relu_seed", &mane::pangaea_relu_seed);
+  m.def("pangaea_swish_seed", &mane::pangaea_swish_seed);
+  m.def("pangaea_mish_seed", &mane::pangaea_mish_seed);
+  m.def("pangaea_format_expr", &mane::pangaea_format_expr, nb::arg("genome"));
+  m.def("pangaea_init", &mane::pangaea_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("pangaea_ask", &mane::pangaea_ask, nb::arg("state"));
+  m.def("pangaea_tell", &mane::pangaea_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("val_accuracy"), nb::arg("config"));
+
+  nb::class_<mane::PbtHyperparams>(m, "PbtHyperparams")
+      .def(nb::init<>())
+      .def_rw("learning_rate", &mane::PbtHyperparams::learning_rate)
+      .def_rw("weight_decay", &mane::PbtHyperparams::weight_decay)
+      .def_rw("dropout", &mane::PbtHyperparams::dropout)
+      .def_rw("aug_noise_std", &mane::PbtHyperparams::aug_noise_std)
+      .def_rw("aug_cutout_prob", &mane::PbtHyperparams::aug_cutout_prob)
+      .def_rw("aug_shift_frac", &mane::PbtHyperparams::aug_shift_frac)
+      .def_rw("aug_mixup_alpha", &mane::PbtHyperparams::aug_mixup_alpha);
+
+  nb::class_<mane::PbtMember>(m, "PbtMember")
+      .def(nb::init<>())
+      .def_ro("id", &mane::PbtMember::id)
+      .def_ro("donor_id", &mane::PbtMember::donor_id)
+      .def_ro("hparams", &mane::PbtMember::hparams)
+      .def_ro("fitness", &mane::PbtMember::fitness)
+      .def_ro("val_accuracy", &mane::PbtMember::val_accuracy)
+      .def_ro("step", &mane::PbtMember::step)
+      .def_ro("exploited", &mane::PbtMember::exploited);
+
+  nb::class_<mane::PbtConfig>(m, "PbtConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::PbtConfig::popsize)
+      .def_rw("exploit_fraction", &mane::PbtConfig::exploit_fraction)
+      .def_rw("perturb_prob", &mane::PbtConfig::perturb_prob)
+      .def_rw("resample_prob", &mane::PbtConfig::resample_prob)
+      .def_rw("lr_min", &mane::PbtConfig::lr_min)
+      .def_rw("lr_max", &mane::PbtConfig::lr_max)
+      .def_rw("wd_min", &mane::PbtConfig::wd_min)
+      .def_rw("wd_max", &mane::PbtConfig::wd_max)
+      .def_rw("max_dropout", &mane::PbtConfig::max_dropout)
+      .def_rw("max_noise_std", &mane::PbtConfig::max_noise_std)
+      .def_rw("max_cutout_prob", &mane::PbtConfig::max_cutout_prob)
+      .def_rw("max_shift_frac", &mane::PbtConfig::max_shift_frac)
+      .def_rw("max_mixup_alpha", &mane::PbtConfig::max_mixup_alpha);
+
+  nb::class_<mane::PbtStepResult>(m, "PbtStepResult")
+      .def_ro("donor_indices", &mane::PbtStepResult::donor_indices)
+      .def_ro("exploited", &mane::PbtStepResult::exploited);
+
+  nb::class_<mane::PbtState>(m, "PbtState")
+      .def_ro("members", &mane::PbtState::members)
+      .def_ro("best_idx", &mane::PbtState::best_idx)
+      .def_ro("best_fitness", &mane::PbtState::best_fitness)
+      .def_ro("round", &mane::PbtState::round);
+
+  m.def("pbt_init", &mane::pbt_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def(
+      "pbt_exploit_and_explore",
+      &mane::pbt_exploit_and_explore,
+      nb::arg("state"),
+      nb::arg("fitness"),
+      nb::arg("val_accuracy"),
+      nb::arg("config"));
+
+  nb::class_<mane::HebbianEpisodeTrace>(m, "HebbianEpisodeTrace")
+      .def_ro("states", &mane::HebbianEpisodeTrace::states)
+      .def_ro("weight_norms", &mane::HebbianEpisodeTrace::weight_norms)
+      .def_ro("w1_snapshots", &mane::HebbianEpisodeTrace::w1_snapshots)
+      .def_ro("total_return", &mane::HebbianEpisodeTrace::total_return)
+      .def_ro("steps", &mane::HebbianEpisodeTrace::steps);
+
+  m.def(
+      "hebbian_mlp_num_params",
+      &mane::hebbian_mlp_num_params,
+      nb::arg("in_dim"),
+      nb::arg("hidden_dim"),
+      nb::arg("out_dim"));
+  m.def(
+      "hebbian_cartpole_rollout",
+      &mane::hebbian_cartpole_rollout,
+      nb::arg("hebb_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 500,
+      nb::arg("flip_step") = 0,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "hebbian_cartpole_record",
+      &mane::hebbian_cartpole_record,
+      nb::arg("hebb_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("seed") = 0,
+      nb::arg("max_steps") = 500,
+      nb::arg("flip_step") = 0,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
 }
