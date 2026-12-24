@@ -3560,12 +3560,254 @@ def animate_deep_neuroevolution(
         plt.close(fig)
 
 
+def animate_rtneat_arena(
+    history: list[dict[str, Any]],
+    output_path: str | Path,
+    *,
+    flip_tick: int = 1500,
+    fps: int = 16,
+    dpi: int = 120,
+    hold_end_frames: int = 12,
+) -> Path:
+    """Render a NERO-style live rtNEAT real-time evolution animation showing:
+      - Left:  Live 2D arena with P agents colored by NEAT Species, moving Beacon & Hazard,
+               and golden hot-swap birth rings whenever rtNEAT replaces 1 agent.
+      - Right: Live Mean Distance to Beacon (showing continuous adaptation across a mid-run
+               reward slider flip!) & cumulative single-agent replacements + species count.
+    """
+    plt, animation, _, np = _require_viz_deps()
+    import matplotlib.gridspec as gridspec
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#fbbf24"
+    violet = "#a78bfa"
+    sp_pal = [cyan, emerald, violet, gold, "#60a5fa", "#f472b6", "#a3e635", "#fb923c"]
+
+    if not history:
+        raise ValueError("animate_rtneat_arena requires non-empty history")
+
+    n_f = len(history)
+    ticks = np.array([h["tick"] for h in history], dtype=np.int32)
+    bdists = np.array([h["mean_beacon_dist"] for h in history], dtype=np.float32)
+    reps = np.array([h["replacements"] for h in history], dtype=np.int32)
+    nsps = np.array([h["num_species"] for h in history], dtype=np.int32)
+
+    frame_ids = list(range(n_f)) + [n_f - 1] * hold_end_frames
+
+    fig = plt.figure(figsize=(14.0, 6.8), facecolor=bg)
+    gs = gridspec.GridSpec(
+        2, 2, width_ratios=[1.15, 1.0], hspace=0.34, wspace=0.20,
+        left=0.04, right=0.96, top=0.84, bottom=0.09
+    )
+    ax_ar = fig.add_subplot(gs[:, 0])
+    ax_dist = fig.add_subplot(gs[0, 1])
+    ax_rep = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE rtNEAT  —  Real-Time Neuroevolution in a Live NERO Arena (Stanley et al., 2005)",
+        color=fg, fontsize=12.8, fontweight="bold", y=0.962,
+    )
+    sub_txt = fig.text(0.5, 0.908, "", ha="center", va="center", color=muted, fontsize=9.3)
+
+    def _draw_frame(idx: int):
+        h = history[idx]
+        cur_t = int(h["tick"])
+        phase2 = cur_t >= flip_tick
+        phase_lbl = "PHASE 2: EVADE BEACON (Reward Flipped Live!)" if phase2 else "PHASE 1: APPROACH & SWARM BEACON"
+        phase_col = coral if phase2 else emerald
+
+        sub_txt.set_text(
+            f"Live Tick {cur_t:4d}/{int(ticks[-1])}   •   {phase_lbl}   •   "
+            f"Single-Agent Hot-Swaps: {int(h['replacements'])}   •   Live Species: {int(h['num_species'])}"
+        )
+
+        # --- Left: Live Arena ---
+        ax_ar.clear()
+        ax_ar.set_facecolor(panel_bg)
+        ax_ar.axhline(0.0, color="#1e293b", lw=0.7)
+        ax_ar.axvline(0.0, color="#1e293b", lw=0.7)
+
+        bx, by = float(h["beacon"][0]), float(h["beacon"][1])
+        hx, hy = float(h["hazard"][0]), float(h["hazard"][1])
+
+        # Hazard zone (coral) & Beacon zone (emerald or coral repel ring in phase 2)
+        ax_ar.add_patch(plt.Circle((hx, hy), 0.22, facecolor=coral, edgecolor=coral, alpha=0.14, lw=1.2, ls="--", zorder=2))
+        ax_ar.scatter([hx], [hy], s=140, marker="X", color=coral, edgecolors=bg, lw=0.9, zorder=7)
+        ax_ar.add_patch(plt.Circle((bx, by), 0.24, facecolor=phase_col, edgecolor=phase_col, alpha=0.16, lw=1.4, zorder=2))
+        ax_ar.scatter([bx], [by], s=210, marker="*", color=gold if not phase2 else coral, edgecolors=bg, lw=0.9, zorder=8)
+
+        pos = np.asarray(h["pos"], dtype=np.float32)
+        hdg = np.asarray(h["heading"], dtype=np.float32)
+        sids = np.asarray(h["species_ids"], dtype=np.int32)
+        ages = np.asarray(h["ages"], dtype=np.int32)
+
+        for i in range(len(pos)):
+            x, y, th = float(pos[i, 0]), float(pos[i, 1]), float(hdg[i])
+            col = sp_pal[int(sids[i]) % len(sp_pal)]
+            # Highlight freshly hot-swapped rtNEAT offspring (age < 35) with golden halo
+            if int(ages[i]) < 35:
+                ax_ar.add_patch(plt.Circle((x, y), 0.065, fill=False, edgecolor=gold, lw=1.6, alpha=0.85, zorder=5))
+            ax_ar.scatter([x], [y], s=58, color=col, edgecolors=bg, lw=0.8, zorder=6)
+            ax_ar.plot([x, x + 0.065 * math.cos(th)], [y, y + 0.065 * math.sin(th)], color=fg, lw=1.4, zorder=7)
+
+        ax_ar.set_xlim(-1.04, 1.04)
+        ax_ar.set_ylim(-1.04, 1.04)
+        ax_ar.set_aspect("equal")
+        ax_ar.set_xticks([])
+        ax_ar.set_yticks([])
+        ax_ar.set_title(
+            f"Live Squad ({len(pos)} Agents, Colored by Species)\n{phase_lbl}",
+            color=phase_col, fontsize=9.6, fontweight="bold", pad=6,
+        )
+        for sp in ax_ar.spines.values():
+            sp.set_color(phase_col)
+            sp.set_linewidth(1.6)
+
+        # --- Top-Right: Mean Distance to Beacon ---
+        end_i = idx + 1
+        ax_dist.clear()
+        ax_dist.set_facecolor(panel_bg)
+        ax_dist.axvline(flip_tick, color=gold, lw=1.6, ls="--", alpha=0.85)
+        ax_dist.text(flip_tick + 30, 1.38, "Live Flip:\nApproach → Evade", color=gold, fontsize=7.8, fontweight="bold", va="top")
+        ax_dist.plot(ticks[:end_i], bdists[:end_i], color=cyan, lw=2.3)
+        ax_dist.fill_between(ticks[:end_i], bdists[:end_i], color=cyan, alpha=0.14)
+        ax_dist.set_xlim(int(ticks[0]), max(int(ticks[-1]), int(ticks[0]) + 1))
+        ax_dist.set_ylim(0.0, 1.50)
+        ax_dist.set_xlabel("Simulation Tick", color=muted, fontsize=8.3)
+        ax_dist.set_ylabel("Mean Dist to Beacon", color=muted, fontsize=8.3)
+        ax_dist.set_title("Real-Time Behavioral Adaptation (Zero Population Resets!)", color=fg, fontsize=9.3, fontweight="bold", pad=5)
+        ax_dist.tick_params(colors=muted, labelsize=8.0)
+        ax_dist.grid(True, color="#1e293b", lw=0.7)
+        for sp in ax_dist.spines.values():
+            sp.set_color("#334155")
+
+        # --- Bottom-Right: Cumulative Replacements & Species ---
+        ax_rep.clear()
+        ax_rep.set_facecolor(panel_bg)
+        ax_rep.axvline(flip_tick, color=gold, lw=1.4, ls="--", alpha=0.7)
+        ax_rep.plot(ticks[:end_i], reps[:end_i], color=emerald, lw=2.2, label="Cumulative Hot-Swaps")
+        ax_rep.set_xlim(int(ticks[0]), max(int(ticks[-1]), int(ticks[0]) + 1))
+        ax_rep.set_ylim(0, max(10, int(reps.max()) * 1.12))
+        ax_rep.set_xlabel("Simulation Tick", color=muted, fontsize=8.3)
+        ax_rep.set_ylabel("Total Replacements", color=emerald, fontsize=8.3)
+        ax_rep.set_title(f"Steady-State rtNEAT Turnover  (Active Species: {int(nsps[idx])})", color=fg, fontsize=9.3, fontweight="bold", pad=5)
+        ax_rep.tick_params(colors=muted, labelsize=8.0)
+        ax_rep.grid(True, color="#1e293b", lw=0.7)
+        ax_rep.legend(loc="upper left", frameon=True, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.8)
+        for sp in ax_rep.spines.values():
+            sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def animate_cppn_3d_gallery(
+    meshes: list[Any],
+    labels: list[str],
+    output_path: str | Path,
+    *,
+    title: str = "MANE Interactive 3D CPPN Evolution — Evolved Watertight 3D Artifacts (EndlessForms)",
+    num_frames: int = 36,
+    fps: int = 12,
+    dpi: int = 115,
+) -> Path:
+    """Render a rotating 2x3 Phong-shaded gallery of 3D CPPN ``Mesh3D`` artifacts."""
+    plt, animation, _, np = _require_viz_deps()
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+
+    bg = "#0b1120"
+    panel_bg = "#0f172a"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+
+    k = min(6, len(meshes))
+    if k == 0:
+        raise ValueError("animate_cppn_3d_gallery requires at least 1 mesh")
+
+    # Precompute ALL triangles, face normals, and vibrant base face colors (never drop faces!)
+    precomp = []
+    for i in range(k):
+        m = meshes[i]
+        v = np.asarray(m.vertices, dtype=np.float32)
+        c = np.asarray(m.colors, dtype=np.float32)
+        f = np.asarray(m.faces, dtype=np.int32)
+        tris = v[f]  # (F, 3, 3)
+        e1 = tris[:, 1] - tris[:, 0]
+        e2 = tris[:, 2] - tris[:, 0]
+        fn = np.cross(e1, e2)
+        fn /= np.maximum(1e-8, np.linalg.norm(fn, axis=1, keepdims=True))
+        fcol = np.mean(c[f], axis=1)  # (F, 3)
+        # Gently boost color vibrancy & lift very dark CPPN regions so 3D form pops cleanly
+        fcol = np.clip(0.18 + 0.82 * fcol, 0.0, 1.0)
+        precomp.append((tris, fn, fcol, int(m.num_faces)))
+
+    rows = 1 if k <= 3 else 2
+    cols = min(3, k)
+    fig = plt.figure(figsize=(4.4 * cols, 4.1 * rows + 0.9), facecolor=bg)
+    axes = [fig.add_subplot(rows, cols, i + 1, projection="3d") for i in range(k)]
+    fig.subplots_adjust(left=0.02, right=0.98, top=0.84, bottom=0.04, wspace=0.08, hspace=0.18)
+    fig.suptitle(title, color=fg, fontsize=12.4, fontweight="bold", y=0.955)
+    fig.text(
+        0.5, 0.902,
+        "Single-Dispatch Metal 3D CPPN Volumetric Rendering + Watertight Marching Tetrahedra (.obj / .stl Export)",
+        ha="center", va="center", color=muted, fontsize=9.2,
+    )
+
+    def _draw_frame(fi: int):
+        azim = -60.0 + (360.0 * fi / float(max(1, num_frames)))
+        rad = math.radians(azim)
+        # Key directional light + soft cool rim light + subtle specular highlight
+        key_l = np.array([math.cos(rad + 0.55) * 0.70, math.sin(rad + 0.55) * 0.70, 0.58], dtype=np.float32)
+        key_l /= np.linalg.norm(key_l)
+        rim_l = np.array([-math.cos(rad - 0.4) * 0.8, -math.sin(rad - 0.4) * 0.8, 0.35], dtype=np.float32)
+        rim_l /= np.linalg.norm(rim_l)
+        view_v = np.array([math.cos(rad) * 0.92, math.sin(rad) * 0.92, 0.38], dtype=np.float32)
+        view_v /= np.linalg.norm(view_v)
+        half_v = key_l + view_v
+        half_v /= np.linalg.norm(half_v)
+
+        for i, ax in enumerate(axes):
+            tris, fn, fcol, n_faces = precomp[i]
+            ax.clear()
+            ax.set_facecolor(panel_bg)
+            diff = np.clip(fn @ key_l, 0.0, 1.0)
+            rim = np.clip(fn @ rim_l, 0.0, 1.0)
+            spec = np.power(np.clip(fn @ half_v, 0.0, 1.0), 18.0) * 0.24
+            lit_rgb = fcol * (0.28 + 0.72 * diff[:, None]) + rim[:, None] * np.array([0.07, 0.14, 0.22], dtype=np.float32) + spec[:, None]
+            rgba = np.concatenate([np.clip(lit_rgb, 0.0, 1.0), np.ones((len(fcol), 1), dtype=np.float32)], axis=1)
+            poly = Poly3DCollection(tris, facecolors=rgba, edgecolors=rgba, linewidths=0.14)
+            ax.add_collection3d(poly)
+            ax.set_xlim(-0.98, 0.98)
+            ax.set_ylim(-0.98, 0.98)
+            ax.set_zlim(-0.98, 0.98)
+            ax.set_axis_off()
+            ax.view_init(elev=22.0, azim=azim)
+            ax.set_title(f"{labels[i]}\n({n_faces:,} tris)", color=cyan, fontsize=9.0, fontweight="bold", pad=2)
+
+    anim = animation.FuncAnimation(fig, _draw_frame, frames=range(num_frames), blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
     "animate_cartpole_evolution",
+    "animate_cppn_3d_gallery",
     "animate_cppn_evolution",
     "animate_deep_neuroevolution",
     "animate_es_hyperneat_evolution",
@@ -3578,6 +3820,7 @@ __all__ = [
     "animate_novelty_search_maze",
     "animate_qd_illumination",
     "animate_robots_showcase",
+    "animate_rtneat_arena",
     "record_2d_optimization",
     "record_cartpole_episode",
 ]

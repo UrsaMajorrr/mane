@@ -425,6 +425,38 @@ NeatGenome crossover(
   return child;
 }
 
+} // namespace
+
+NeatGenome neat_breed_one(
+    const NeatGenome& parent1,
+    float fit1,
+    const NeatGenome& parent2,
+    float fit2,
+    NeatState& state,
+    const NeatConfig& config,
+    bool allow_crossover) {
+  FastRng rng(state.rng_state);
+  NeatGenome child = (allow_crossover && rng.uniform() < config.crossover_rate)
+                         ? crossover(parent1, fit1, parent2, fit2, config, rng)
+                         : ((fit2 > fit1) ? parent2 : parent1);
+  child.fitness = 0.0f;
+  child.species_id = -1;
+  mutate_weights_and_biases(child, config, rng);
+  if (rng.uniform() < config.add_node_rate) {
+    mutate_add_node(child, state, config, rng);
+  }
+  if (rng.uniform() < config.add_conn_rate) {
+    mutate_add_connection(child, state, config, rng);
+  }
+  if (rng.uniform() < config.toggle_conn_rate) {
+    mutate_toggle_connection(child, rng);
+  }
+  state.rng_state = rng.s;
+  return child;
+}
+
+namespace {
+
 float apply_activation_cpu(float x, NeatActivation act) {
   constexpr float kPi = 3.14159265358979323846f;
   switch (act) {

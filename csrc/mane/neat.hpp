@@ -170,6 +170,17 @@ float neat_compatibility_distance(
     const NeatGenome& b,
     const NeatConfig& config);
 
+/// Breed a single offspring genome from `(parent1, parent2)` via NEAT crossover +
+/// weight/bias/structural/activation mutation, updating historical markings inside `state`.
+NeatGenome neat_breed_one(
+    const NeatGenome& parent1,
+    float fit1,
+    const NeatGenome& parent2,
+    float fit2,
+    NeatState& state,
+    const NeatConfig& config,
+    bool allow_crossover = true);
+
 /// Vectorized forward pass over a NeatBatch using the fused CSR Metal kernel (with CPU fallback).
 ///   x: (B, num_inputs) -> outputs (P, B, num_outputs)
 ///   or (P, B, num_inputs) -> outputs (P, B, num_outputs)

@@ -41,6 +41,8 @@ add_library(
   csrc/mane/qd_emitters.cpp
   csrc/mane/dip.cpp
   csrc/mane/codeepneat.cpp
+  csrc/mane/rtneat.cpp
+  csrc/mane/cppn3d.cpp
 )
 target_include_directories(mane_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/csrc)
 target_link_libraries(mane_core PUBLIC mlx)

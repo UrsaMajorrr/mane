@@ -9,11 +9,13 @@ from mane.dppn import DPPN
 from mane.es_hyperneat import ESHyperNEAT
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
+from mane.interactive3d import InteractiveCPPN3D
 from mane.map_elites import CMAMAE, CMAME, CMAMEGA, MAPElites, MEES
 from mane.neat import NEAT
 from mane.novelty import NSLC, NoveltyArchive, NoveltySearch
 from mane.policy import Policy
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
+from mane.rtneat import RtNEAT, RtNeatArena
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
 
 __version__ = "0.1.0"
@@ -35,6 +37,7 @@ __all__ = [
     "HyperNEAT",
     "HyperNetwork",
     "HyperRNN",
+    "InteractiveCPPN3D",
     "MAPElites",
     "MEES",
     "MazeRobot",
@@ -48,6 +51,8 @@ __all__ = [
     "OpenAIES",
     "PlanarWalker",
     "Policy",
+    "RtNEAT",
+    "RtNeatArena",
     "SimpleGA",
     "SNES",
     "Strategy",

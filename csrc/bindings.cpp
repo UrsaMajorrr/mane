@@ -16,6 +16,8 @@
 #include "mane/qd_emitters.hpp"
 #include "mane/dip.hpp"
 #include "mane/codeepneat.hpp"
+#include "mane/rtneat.hpp"
+#include "mane/cppn3d.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1405,4 +1407,76 @@ NB_MODULE(_core, m) {
       nb::arg("state"),
       nb::arg("fitnesses"),
       nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // rtNEAT (Stanley, Bryant & Miikkulainen, 2005 — NERO Real-Time Evolution)
+  // --------------------------------------------------------------------------
+  m.def(
+      "neat_breed_one",
+      &mane::neat_breed_one,
+      nb::arg("parent1"),
+      nb::arg("fit1"),
+      nb::arg("parent2"),
+      nb::arg("fit2"),
+      nb::arg("state"),
+      nb::arg("config"),
+      nb::arg("allow_crossover") = true);
+
+  nb::class_<mane::RtNeatConfig>(m, "RtNeatConfig")
+      .def(nb::init<>())
+      .def_rw("neat", &mane::RtNeatConfig::neat)
+      .def_rw("min_lifetime", &mane::RtNeatConfig::min_lifetime)
+      .def_rw("replacement_interval", &mane::RtNeatConfig::replacement_interval)
+      .def_rw("fitness_ema_alpha", &mane::RtNeatConfig::fitness_ema_alpha);
+
+  nb::class_<mane::RtNeatState>(m, "RtNeatState")
+      .def_ro("neat", &mane::RtNeatState::neat)
+      .def_ro("compiled_batch", &mane::RtNeatState::compiled_batch)
+      .def_ro("ages", &mane::RtNeatState::ages)
+      .def_ro("live_fitness", &mane::RtNeatState::live_fitness)
+      .def_ro("cumulative_reward", &mane::RtNeatState::cumulative_reward)
+      .def_ro("total_ticks", &mane::RtNeatState::total_ticks)
+      .def_ro("total_replacements", &mane::RtNeatState::total_replacements)
+      .def_ro("ticks_since_replace", &mane::RtNeatState::ticks_since_replace)
+      .def_ro("last_replaced_slot", &mane::RtNeatState::last_replaced_slot);
+
+  m.def("rtneat_init", &mane::rtneat_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("rtneat_act", &mane::rtneat_act, nb::arg("state"), nb::arg("obs"));
+  m.def(
+      "rtneat_step_inplace",
+      &mane::rtneat_step_inplace,
+      nb::arg("state"),
+      nb::arg("step_rewards"),
+      nb::arg("config"));
+
+  // --------------------------------------------------------------------------
+  // 3D CPPN Volumetric Renderer & Watertight Mesh Extractor (EndlessForms)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::Mesh3D>(m, "Mesh3D")
+      .def_ro("vertices", &mane::Mesh3D::vertices)
+      .def_ro("normals", &mane::Mesh3D::normals)
+      .def_ro("colors", &mane::Mesh3D::colors)
+      .def_ro("faces", &mane::Mesh3D::faces)
+      .def_ro("num_vertices", &mane::Mesh3D::num_vertices)
+      .def_ro("num_faces", &mane::Mesh3D::num_faces)
+      .def_ro("fill_ratio", &mane::Mesh3D::fill_ratio);
+
+  m.def(
+      "cppn_render_3d",
+      &mane::cppn_render_3d,
+      nb::arg("batch"),
+      nb::arg("depth"),
+      nb::arg("height"),
+      nb::arg("width"),
+      nb::arg("include_radius") = true,
+      nb::arg("mirror_x") = true,
+      nb::arg("scale") = 1.0f);
+  m.def(
+      "cppn_extract_mesh",
+      &mane::cppn_extract_mesh,
+      nb::arg("volume"),
+      nb::arg("iso_level") = 0.0f,
+      nb::arg("scale") = 1.0f);
+  m.def("export_mesh_obj", &mane::export_mesh_obj, nb::arg("mesh"), nb::arg("path"));
+  m.def("export_mesh_stl", &mane::export_mesh_stl, nb::arg("mesh"), nb::arg("path"));
 }
