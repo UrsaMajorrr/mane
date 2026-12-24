@@ -3801,6 +3801,324 @@ def animate_cppn_3d_gallery(
         plt.close(fig)
 
 
+def animate_nca_family(
+    nca_traj: list[np.ndarray],
+    nca_target: np.ndarray,
+    nca_damage_step: int,
+    caneat_traj: list[np.ndarray],
+    caneat_label: str,
+    hypernca_grids: list[np.ndarray],
+    hypernca_weights: list[np.ndarray],
+    hypernca_fitness: float,
+    output_path: str | Path,
+    *,
+    title: str = "MANE Cellular Morphogenesis — Growing NCA, CA-NEAT & HyperNCA on Metal GPU",
+    fps: int = 10,
+    dpi: int = 115,
+) -> Path:
+    """Render a 3-panel animation showcasing Growing Self-Repairing NCA, CA-NEAT, and HyperNCA."""
+    plt, animation, _, np = _require_viz_deps()
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+
+    n_frames = len(nca_traj)
+    if n_frames == 0:
+        raise ValueError("nca_traj must not be empty")
+
+    # Precompute NCA MSE curve across growth -> circular damage -> self-repair
+    nca_mses = [float(np.mean((g[:, :, :4] - nca_target) ** 2)) for g in nca_traj]
+
+    fig = plt.figure(figsize=(15.4, 6.5), facecolor=bg)
+    gs = fig.add_gridspec(2, 3, height_ratios=[2.4, 1.0], left=0.04, right=0.97, top=0.79, bottom=0.08, wspace=0.18, hspace=0.30)
+    ax_nca = fig.add_subplot(gs[0, 0])
+    ax_nca_loss = fig.add_subplot(gs[1, 0])
+    ax_ca = fig.add_subplot(gs[0, 1])
+    ax_ca_info = fig.add_subplot(gs[1, 1])
+    ax_hsub = fig.add_subplot(gs[0, 2])
+    ax_hw = fig.add_subplot(gs[1, 2])
+
+    fig.suptitle(title, color=fg, fontsize=13.2, fontweight="bold", y=0.955)
+    sub_txt = fig.text(0.5, 0.902, "", ha="center", va="center", color=muted, fontsize=9.4)
+
+    def _to_rgb(g: np.ndarray) -> np.ndarray:
+        if g.shape[-1] >= 4:
+            rgb = np.clip(g[:, :, :3], 0.0, 1.0)
+            a = np.clip(g[:, :, 3:4], 0.0, 1.0)
+            # Composite over dark slate background
+            bg_col = np.array([[[15 / 255.0, 23 / 255.0, 42 / 255.0]]], dtype=np.float32)
+            return rgb * a + bg_col * (1.0 - a)
+        return np.clip(0.5 + 0.5 * np.tanh(g[:, :, :3]), 0.0, 1.0)
+
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * 10
+
+    def _draw(fi: int):
+        ca_i = min(len(caneat_traj) - 1, int(round(fi * (len(caneat_traj) - 1) / max(1, n_frames - 1))))
+        hn_i = min(len(hypernca_grids) - 1, int(round(fi * (len(hypernca_grids) - 1) / max(1, n_frames - 1))))
+
+        phase = "PHASE 1: GROWING FROM 1 SEED CELL" if fi < nca_damage_step else (
+            "DAMAGE BLAST!" if fi == nca_damage_step else "PHASE 2: SELF-REPAIR REGENERATION"
+        )
+        sub_txt.set_text(f"Developmental Step {fi}/{n_frames - 1}  •  {phase}  •  HyperNCA CartPole Score: {hypernca_fitness:.0f}/500")
+
+        # --- Panel 1: Growing & Self-Repairing NCA ---
+        ax_nca.clear()
+        ax_nca.imshow(_to_rgb(nca_traj[fi]), interpolation="nearest")
+        ax_nca.set_xticks([]); ax_nca.set_yticks([])
+        c_border = coral if nca_damage_step <= fi <= nca_damage_step + 2 else emerald
+        ax_nca.set_title(
+            f"Growing NCA (Mordvintsev et al., 2020)\nMSE = {nca_mses[fi]:.4f}",
+            color=c_border, fontsize=9.8, fontweight="bold", pad=6,
+        )
+        for sp in ax_nca.spines.values():
+            sp.set_color(c_border); sp.set_linewidth(1.8)
+
+        ax_nca_loss.clear()
+        ax_nca_loss.set_facecolor(panel_bg)
+        ax_nca_loss.axvline(nca_damage_step, color=coral, ls="--", lw=1.4, alpha=0.9)
+        ax_nca_loss.plot(range(fi + 1), nca_mses[: fi + 1], color=emerald, lw=2.0)
+        ax_nca_loss.set_xlim(0, n_frames - 1)
+        ax_nca_loss.set_ylim(0, max(0.05, max(nca_mses) * 1.15))
+        ax_nca_loss.set_xlabel("NCA Step", color=muted, fontsize=8.0)
+        ax_nca_loss.set_ylabel("RGBA MSE", color=muted, fontsize=8.0)
+        ax_nca_loss.text(nca_damage_step + 0.8, max(nca_mses) * 0.92, "Damage!", color=coral, fontsize=7.6, fontweight="bold")
+        ax_nca_loss.tick_params(colors=muted, labelsize=7.5)
+        ax_nca_loss.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_nca_loss.spines.values(): sp.set_color("#334155")
+
+        # --- Panel 2: CA-NEAT Evolved Cellular Automaton ---
+        ax_ca.clear()
+        ax_ca.imshow(_to_rgb(caneat_traj[ca_i]), interpolation="nearest")
+        ax_ca.set_xticks([]); ax_ca.set_yticks([])
+        ax_ca.set_title(f"CA-NEAT Evolved Local Rule\n{caneat_label}", color=cyan, fontsize=9.8, fontweight="bold", pad=6)
+        for sp in ax_ca.spines.values():
+            sp.set_color(cyan); sp.set_linewidth(1.5)
+
+        ax_ca_info.clear()
+        ax_ca_info.set_facecolor(panel_bg)
+        # Plot per-channel mean activation over CA-NEAT steps
+        ch_means = np.array([g.mean(axis=(0, 1))[:4] for g in caneat_traj[: ca_i + 1]])
+        for ci, (col_c, lbl) in enumerate(zip([coral, emerald, cyan, gold], ["R", "G", "B", "A"])):
+            if ci < ch_means.shape[1]:
+                ax_ca_info.plot(range(ca_i + 1), ch_means[:, ci], color=col_c, lw=1.7, label=lbl)
+        ax_ca_info.set_xlim(0, max(1, len(caneat_traj) - 1))
+        ax_ca_info.set_ylim(-0.2, 1.2)
+        ax_ca_info.set_xlabel("CA-NEAT Step", color=muted, fontsize=8.0)
+        ax_ca_info.set_ylabel("Mean Ch", color=muted, fontsize=8.0)
+        ax_ca_info.legend(loc="upper left", ncol=4, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.0, handlelength=1.0)
+        ax_ca_info.tick_params(colors=muted, labelsize=7.5)
+        ax_ca_info.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_ca_info.spines.values(): sp.set_color("#334155")
+
+        # --- Panel 3: HyperNCA Developmental Substrate -> Policy Weights ---
+        ax_hsub.clear()
+        sg = hypernca_grids[hn_i]
+        # Visualize first 3 morphogen channels smoothly mapped to RGB
+        sub_rgb = np.clip(0.5 + 0.5 * np.tanh(sg[:, :, :3]), 0.0, 1.0)
+        ax_hsub.imshow(sub_rgb, interpolation="nearest")
+        ax_hsub.set_xticks([]); ax_hsub.set_yticks([])
+        ax_hsub.set_title(
+            f"HyperNCA Morphogenetic Substrate\nDev Step {hn_i}/{len(hypernca_grids) - 1} ({sg.shape[0]}x{sg.shape[1]}x{sg.shape[2]})",
+            color=gold, fontsize=9.8, fontweight="bold", pad=6,
+        )
+        for sp in ax_hsub.spines.values():
+            sp.set_color(gold); sp.set_linewidth(1.5)
+
+        ax_hw.clear()
+        w_vec = hypernca_weights[hn_i]
+        cols_w = 16
+        rows_w = max(1, (len(w_vec) + cols_w - 1) // cols_w)
+        pad_w = np.zeros(rows_w * cols_w, dtype=np.float32)
+        pad_w[: len(w_vec)] = w_vec
+        w_mat = pad_w.reshape(rows_w, cols_w)
+        vmax = max(0.5, float(np.percentile(np.abs(hypernca_weights[-1]), 98)))
+        ax_hw.imshow(w_mat, cmap="coolwarm", vmin=-vmax, vmax=vmax, aspect="auto", interpolation="nearest")
+        ax_hw.set_xticks([]); ax_hw.set_yticks([])
+        ax_hw.set_xlabel(f"Decoded MLP Weights ({len(w_vec)} params)", color=muted, fontsize=8.0)
+        for sp in ax_hw.spines.values(): sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
+def animate_ndp_family(
+    gca_traj: list[np.ndarray],
+    gca_adj: np.ndarray,
+    ndp_snaps: list[tuple[np.ndarray, np.ndarray, int]],
+    ndp_io: tuple[int, int],
+    lifelong_weights: list[np.ndarray],
+    lifelong_acc: list[float],
+    lifelong_flip_tick: int,
+    output_path: str | Path,
+    *,
+    title: str = "MANE Developmental Graphs — GCA, NDP Mitosis & Lifelong Hebbian NDP",
+    fps: int = 8,
+    dpi: int = 115,
+) -> Path:
+    """Render a 3-panel animation showcasing GCA message passing, NDP cellular mitosis, and Lifelong NDP."""
+    plt, animation, _, np = _require_viz_deps()
+
+    bg = "#0b1120"
+    panel_bg = "#111827"
+    fg = "#e2e8f0"
+    muted = "#94a3b8"
+    cyan = "#38bdf8"
+    emerald = "#34d399"
+    coral = "#fb7185"
+    gold = "#facc15"
+    violet = "#a78bfa"
+
+    n_frames = max(len(gca_traj), len(lifelong_weights))
+    n_gca = gca_adj.shape[0]
+    gca_ang = np.linspace(0, 2 * np.pi, n_gca, endpoint=False)
+    gca_xy = np.stack([np.cos(gca_ang), np.sin(gca_ang)], axis=1)
+
+    n_in, n_out = ndp_io
+    n_max = ndp_snaps[-1][0].shape[0]
+    # Fixed deterministic circular-layered layout for NDP nodes so mitosis spawns smoothly into place!
+    ndp_xy = np.zeros((n_max, 2), dtype=np.float32)
+    for i in range(n_max):
+        if i < n_in:
+            y = np.linspace(-0.6, 0.6, max(1, n_in))[i] if n_in > 1 else 0.0
+            ndp_xy[i] = [-0.88, y]
+        elif i < n_in + n_out:
+            j = i - n_in
+            y = np.linspace(-0.5, 0.5, max(1, n_out))[j] if n_out > 1 else 0.0
+            ndp_xy[i] = [0.88, y]
+        else:
+            k = i - (n_in + n_out)
+            m_hid = max(1, n_max - n_in - n_out)
+            ang = 2 * np.pi * k / m_hid + 0.35
+            rad = 0.42 + 0.16 * (k % 2)
+            ndp_xy[i] = [rad * np.cos(ang) * 0.85, rad * np.sin(ang) * 1.15]
+
+    fig = plt.figure(figsize=(15.4, 6.5), facecolor=bg)
+    gs = fig.add_gridspec(2, 3, height_ratios=[2.4, 1.0], left=0.04, right=0.97, top=0.79, bottom=0.08, wspace=0.20, hspace=0.30)
+    ax_gca = fig.add_subplot(gs[0, 0])
+    ax_gca_w = fig.add_subplot(gs[1, 0])
+    ax_ndp = fig.add_subplot(gs[0, 1])
+    ax_ndp_n = fig.add_subplot(gs[1, 1])
+    ax_ln_w = fig.add_subplot(gs[0, 2])
+    ax_ln_a = fig.add_subplot(gs[1, 2])
+
+    fig.suptitle(title, color=fg, fontsize=13.2, fontweight="bold", y=0.955)
+    sub_txt = fig.text(0.5, 0.902, "", ha="center", va="center", color=muted, fontsize=9.4)
+
+    ndp_counts_curve = [s[2] for s in ndp_snaps]
+    vmax_ln = max(0.5, max(float(np.max(np.abs(w))) for w in lifelong_weights))
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * 8
+
+    def _draw(fi: int):
+        gi = min(len(gca_traj) - 1, int(round(fi * (len(gca_traj) - 1) / max(1, n_frames - 1))))
+        ni = min(len(ndp_snaps) - 1, int(round(fi * (len(ndp_snaps) - 1) / max(1, n_frames - 1))))
+        li = min(len(lifelong_weights) - 1, fi)
+
+        phase_l = "PHASE 1 (+cue)" if li < lifelong_flip_tick else "PHASE 2 (-cue INVERTED!)"
+        sub_txt.set_text(
+            f"GCA Step {gi}/{len(gca_traj)-1}  •  NDP Mitosis Step {ni}/{len(ndp_snaps)-1} ({ndp_snaps[ni][2]} live cells)  •  Lifelong Tick {li}/{len(lifelong_weights)-1} [{phase_l}]"
+        )
+
+        # --- Panel 1: GCA Ring Graph Message Passing ---
+        ax_gca.clear()
+        ax_gca.set_facecolor(panel_bg)
+        for u in range(n_gca):
+            for v in range(u + 1, n_gca):
+                if gca_adj[u, v] > 0:
+                    ax_gca.plot([gca_xy[u, 0], gca_xy[v, 0]], [gca_xy[u, 1], gca_xy[v, 1]], color="#334155", lw=1.1, zorder=1)
+        st = gca_traj[gi]
+        cols_g = np.clip(0.5 + 0.5 * st[:, :3], 0.0, 1.0)
+        ax_gca.scatter(gca_xy[:, 0], gca_xy[:, 1], s=190, c=cols_g, edgecolors=fg, lw=1.2, zorder=3)
+        ax_gca.set_xlim(-1.28, 1.28); ax_gca.set_ylim(-1.28, 1.28)
+        ax_gca.set_aspect("equal"); ax_gca.set_xticks([]); ax_gca.set_yticks([])
+        ax_gca.set_title("GCA (Grattarola et al., 2021)\nHarmonic Wave via Local Messages", color=cyan, fontsize=9.8, fontweight="bold", pad=6)
+        for sp in ax_gca.spines.values(): sp.set_color(cyan); sp.set_linewidth(1.5)
+
+        ax_gca_w.clear()
+        ax_gca_w.set_facecolor(panel_bg)
+        ax_gca_w.plot(range(n_gca), st[:, 0], color=cyan, lw=2.0, label="ch0 (cos)")
+        ax_gca_w.plot(range(n_gca), st[:, 1], color=emerald, lw=2.0, label="ch1 (sin)")
+        ax_gca_w.set_xlim(0, n_gca - 1); ax_gca_w.set_ylim(-1.35, 1.35)
+        ax_gca_w.set_xlabel("Ring Node Index", color=muted, fontsize=8.0)
+        ax_gca_w.set_ylabel("State", color=muted, fontsize=8.0)
+        ax_gca_w.legend(loc="upper right", ncol=2, facecolor=bg, edgecolor="#334155", labelcolor=fg, fontsize=7.0)
+        ax_gca_w.tick_params(colors=muted, labelsize=7.5)
+        ax_gca_w.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_gca_w.spines.values(): sp.set_color("#334155")
+
+        # --- Panel 2: NDP Cellular Mitosis Growth ---
+        ax_ndp.clear()
+        ax_ndp.set_facecolor(panel_bg)
+        w_n, m_n, n_live = ndp_snaps[ni]
+        live_idx = np.where(m_n > 0.5)[0]
+        for u in live_idx:
+            for v in live_idx:
+                wv = float(w_n[u, v])
+                if abs(wv) > 0.08:
+                    ec = emerald if wv > 0 else coral
+                    lw = min(2.4, 0.4 + 1.1 * abs(wv))
+                    ax_ndp.plot([ndp_xy[u, 0], ndp_xy[v, 0]], [ndp_xy[u, 1], ndp_xy[v, 1]], color=ec, lw=lw, alpha=0.55, zorder=1)
+        for u in live_idx:
+            nc = cyan if u < n_in else (gold if u < n_in + n_out else violet)
+            ax_ndp.scatter([ndp_xy[u, 0]], [ndp_xy[u, 1]], s=165, color=nc, edgecolors=fg, lw=1.2, zorder=3)
+            lbl = f"I{u}" if u < n_in else (f"O{u-n_in}" if u < n_in + n_out else f"H{u-n_in-n_out}")
+            ax_ndp.text(ndp_xy[u, 0], ndp_xy[u, 1], lbl, color=bg, ha="center", va="center", fontsize=6.5, fontweight="bold", zorder=4)
+        ax_ndp.set_xlim(-1.12, 1.12); ax_ndp.set_ylim(-0.98, 0.98)
+        ax_ndp.set_xticks([]); ax_ndp.set_yticks([])
+        ax_ndp.set_title(f"NDP Mitosis (Najarro et al., 2023)\nSelf-Assembling Graph ({n_live} Cells)", color=violet, fontsize=9.8, fontweight="bold", pad=6)
+        for sp in ax_ndp.spines.values(): sp.set_color(violet); sp.set_linewidth(1.5)
+
+        ax_ndp_n.clear()
+        ax_ndp_n.set_facecolor(panel_bg)
+        ax_ndp_n.step(range(ni + 1), ndp_counts_curve[: ni + 1], where="post", color=violet, lw=2.2)
+        ax_ndp_n.fill_between(range(ni + 1), ndp_counts_curve[: ni + 1], step="post", color=violet, alpha=0.18)
+        ax_ndp_n.set_xlim(0, max(1, len(ndp_snaps) - 1))
+        ax_ndp_n.set_ylim(0, n_max + 2)
+        ax_ndp_n.set_xlabel("Developmental Cycle", color=muted, fontsize=8.0)
+        ax_ndp_n.set_ylabel("Live Cells", color=muted, fontsize=8.0)
+        ax_ndp_n.tick_params(colors=muted, labelsize=7.5)
+        ax_ndp_n.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_ndp_n.spines.values(): sp.set_color("#334155")
+
+        # --- Panel 3: Lifelong NDP Online Hebbian Weight Adaptation ---
+        ax_ln_w.clear()
+        ax_ln_w.imshow(lifelong_weights[li], cmap="coolwarm", vmin=-vmax_ln, vmax=vmax_ln, interpolation="nearest")
+        ax_ln_w.set_xticks([]); ax_ln_w.set_yticks([])
+        c_ln = emerald if li < lifelong_flip_tick else gold
+        ax_ln_w.set_title(
+            f"Lifelong NDP Plastic Synapses (W_t)\nOnline ABCD Hebbian — {phase_l}",
+            color=c_ln, fontsize=9.8, fontweight="bold", pad=6,
+        )
+        for sp in ax_ln_w.spines.values(): sp.set_color(c_ln); sp.set_linewidth(1.6)
+
+        ax_ln_a.clear()
+        ax_ln_a.set_facecolor(panel_bg)
+        ax_ln_a.axvline(lifelong_flip_tick, color=gold, ls="--", lw=1.5)
+        ax_ln_a.plot(range(li + 1), lifelong_acc[: li + 1], color=emerald, lw=2.2)
+        ax_ln_a.set_xlim(0, len(lifelong_weights) - 1)
+        ax_ln_a.set_ylim(0.0, 1.12)
+        ax_ln_a.set_xlabel("Lifetime Tick (Online Plasticity)", color=muted, fontsize=8.0)
+        ax_ln_a.set_ylabel("Rolling Acc", color=muted, fontsize=8.0)
+        ax_ln_a.text(lifelong_flip_tick + 0.5, 0.15, "Cue Flips!", color=gold, fontsize=7.6, fontweight="bold")
+        ax_ln_a.tick_params(colors=muted, labelsize=7.5)
+        ax_ln_a.grid(True, color="#1e293b", lw=0.6)
+        for sp in ax_ln_a.spines.values(): sp.set_color("#334155")
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, blit=False)
+    try:
+        return _save_animation(anim, output_path, fps=fps, dpi=dpi)
+    finally:
+        plt.close(fig)
+
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -3815,6 +4133,8 @@ __all__ = [
     "animate_hypernetworks_showcase",
     "animate_map_elites_lineage",
     "animate_multiagent_hyperneat_evolution",
+    "animate_nca_family",
+    "animate_ndp_family",
     "animate_neat_decision_evolution",
     "animate_neat_evolution",
     "animate_novelty_search_maze",

@@ -11,6 +11,8 @@ from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, 
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.interactive3d import InteractiveCPPN3D
 from mane.map_elites import CMAMAE, CMAME, CMAMEGA, MAPElites, MEES
+from mane.nca import CANEAT, HyperNCA, NCA
+from mane.ndp import GCA, LifelongNDP, NDP
 from mane.neat import NEAT
 from mane.novelty import NSLC, NoveltyArchive, NoveltySearch
 from mane.policy import Policy
@@ -22,6 +24,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "CANEAT",
     "CartPole",
     "CMAES",
     "CMAMAE",
@@ -34,15 +37,20 @@ __all__ = [
     "DIP",
     "DPPN",
     "ESHyperNEAT",
+    "GCA",
+    "HyperNCA",
     "HyperNEAT",
     "HyperNetwork",
     "HyperRNN",
     "InteractiveCPPN3D",
+    "LifelongNDP",
     "MAPElites",
     "MEES",
     "MazeRobot",
     "MultiAgentHyperNEAT",
     "MultiAgentSubstrate",
+    "NCA",
+    "NDP",
     "NEAT",
     "NSLC",
     "NoveltyArchive",

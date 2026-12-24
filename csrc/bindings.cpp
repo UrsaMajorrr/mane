@@ -18,6 +18,8 @@
 #include "mane/codeepneat.hpp"
 #include "mane/rtneat.hpp"
 #include "mane/cppn3d.hpp"
+#include "mane/nca.hpp"
+#include "mane/ndp.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -1479,4 +1481,198 @@ NB_MODULE(_core, m) {
       nb::arg("scale") = 1.0f);
   m.def("export_mesh_obj", &mane::export_mesh_obj, nb::arg("mesh"), nb::arg("path"));
   m.def("export_mesh_stl", &mane::export_mesh_stl, nb::arg("mesh"), nb::arg("path"));
+
+  // --------------------------------------------------------------------------
+  // NCA, CA-NEAT & HyperNCA (Mordvintsev et al. 2020; Najarro et al. 2022)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::NcaConfig>(m, "NcaConfig")
+      .def(nb::init<>())
+      .def_rw("channels", &mane::NcaConfig::channels)
+      .def_rw("hidden_dim", &mane::NcaConfig::hidden_dim)
+      .def_rw("fire_rate", &mane::NcaConfig::fire_rate)
+      .def_rw("alive_threshold", &mane::NcaConfig::alive_threshold)
+      .def_rw("alpha_channel", &mane::NcaConfig::alpha_channel)
+      .def_rw("step_size", &mane::NcaConfig::step_size)
+      .def_rw("use_laplacian", &mane::NcaConfig::use_laplacian)
+      .def_rw("wrap_boundary", &mane::NcaConfig::wrap_boundary)
+      .def_rw("state_clamp", &mane::NcaConfig::state_clamp);
+
+  m.def("nca_perception_dim", &mane::nca_perception_dim, nb::arg("config"));
+  m.def("nca_num_params", &mane::nca_num_params, nb::arg("config"));
+  m.def(
+      "nca_seed_grid",
+      &mane::nca_seed_grid,
+      nb::arg("batch_size"),
+      nb::arg("height"),
+      nb::arg("width"),
+      nb::arg("channels"),
+      nb::arg("alpha_channel") = 3);
+  m.def(
+      "nca_apply_damage",
+      &mane::nca_apply_damage,
+      nb::arg("grid"),
+      nb::arg("cx"),
+      nb::arg("cy"),
+      nb::arg("radius"));
+  m.def(
+      "nca_perceive",
+      &mane::nca_perceive,
+      nb::arg("grid"),
+      nb::arg("use_laplacian") = false,
+      nb::arg("wrap_boundary") = false);
+  m.def(
+      "nca_step",
+      &mane::nca_step,
+      nb::arg("grid"),
+      nb::arg("params"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+  m.def(
+      "nca_rollout",
+      &mane::nca_rollout,
+      nb::arg("grid"),
+      nb::arg("params"),
+      nb::arg("steps"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+
+  nb::class_<mane::CaNeatConfig>(m, "CaNeatConfig")
+      .def(nb::init<>())
+      .def_rw("channels", &mane::CaNeatConfig::channels)
+      .def_rw("use_sobel", &mane::CaNeatConfig::use_sobel)
+      .def_rw("fire_rate", &mane::CaNeatConfig::fire_rate)
+      .def_rw("alive_threshold", &mane::CaNeatConfig::alive_threshold)
+      .def_rw("alpha_channel", &mane::CaNeatConfig::alpha_channel)
+      .def_rw("step_size", &mane::CaNeatConfig::step_size)
+      .def_rw("wrap_boundary", &mane::CaNeatConfig::wrap_boundary)
+      .def_rw("state_clamp", &mane::CaNeatConfig::state_clamp);
+
+  m.def("ca_neat_input_dim", &mane::ca_neat_input_dim, nb::arg("config"));
+  m.def(
+      "ca_neat_step",
+      &mane::ca_neat_step,
+      nb::arg("grid"),
+      nb::arg("batch"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+  m.def(
+      "ca_neat_rollout",
+      &mane::ca_neat_rollout,
+      nb::arg("grid"),
+      nb::arg("batch"),
+      nb::arg("steps"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+
+  nb::class_<mane::HyperNcaConfig>(m, "HyperNcaConfig")
+      .def(nb::init<>())
+      .def_rw("nca", &mane::HyperNcaConfig::nca)
+      .def_rw("target_layer_sizes", &mane::HyperNcaConfig::target_layer_sizes)
+      .def_rw("grid_height", &mane::HyperNcaConfig::grid_height)
+      .def_rw("grid_width", &mane::HyperNcaConfig::grid_width)
+      .def_rw("dev_steps", &mane::HyperNcaConfig::dev_steps)
+      .def_rw("weight_scale", &mane::HyperNcaConfig::weight_scale)
+      .def_rw("coordinate_seed", &mane::HyperNcaConfig::coordinate_seed);
+
+  m.def("hypernca_num_params", &mane::hypernca_num_params, nb::arg("config"));
+  m.def(
+      "hypernca_decode",
+      &mane::hypernca_decode,
+      nb::arg("hyper_params"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+  m.def(
+      "hypernca_develop_and_decode",
+      &mane::hypernca_develop_and_decode,
+      nb::arg("hyper_params"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+
+  // --------------------------------------------------------------------------
+  // GCA, NDP & Lifelong NDP (Grattarola et al. 2021; Najarro et al. 2023)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::GcaConfig>(m, "GcaConfig")
+      .def(nb::init<>())
+      .def_rw("node_dim", &mane::GcaConfig::node_dim)
+      .def_rw("hidden_dim", &mane::GcaConfig::hidden_dim)
+      .def_rw("agg_mode", &mane::GcaConfig::agg_mode)
+      .def_rw("fire_rate", &mane::GcaConfig::fire_rate)
+      .def_rw("step_size", &mane::GcaConfig::step_size)
+      .def_rw("state_clamp", &mane::GcaConfig::state_clamp);
+
+  m.def("gca_num_params", &mane::gca_num_params, nb::arg("config"));
+  m.def(
+      "gca_step",
+      &mane::gca_step,
+      nb::arg("node_states"),
+      nb::arg("adj"),
+      nb::arg("params"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+  m.def(
+      "gca_rollout",
+      &mane::gca_rollout,
+      nb::arg("node_states"),
+      nb::arg("adj"),
+      nb::arg("params"),
+      nb::arg("steps"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+
+  nb::class_<mane::NdpConfig>(m, "NdpConfig")
+      .def(nb::init<>())
+      .def_rw("num_inputs", &mane::NdpConfig::num_inputs)
+      .def_rw("num_outputs", &mane::NdpConfig::num_outputs)
+      .def_rw("init_nodes", &mane::NdpConfig::init_nodes)
+      .def_rw("max_nodes", &mane::NdpConfig::max_nodes)
+      .def_rw("node_dim", &mane::NdpConfig::node_dim)
+      .def_rw("hidden_dim", &mane::NdpConfig::hidden_dim)
+      .def_rw("dev_steps", &mane::NdpConfig::dev_steps)
+      .def_rw("mitosis_threshold", &mane::NdpConfig::mitosis_threshold)
+      .def_rw("max_divisions_per_step", &mane::NdpConfig::max_divisions_per_step)
+      .def_rw("edge_threshold", &mane::NdpConfig::edge_threshold)
+      .def_rw("weight_scale", &mane::NdpConfig::weight_scale)
+      .def_rw("recurrent_steps", &mane::NdpConfig::recurrent_steps)
+      .def_rw("step_size", &mane::NdpConfig::step_size);
+
+  nb::class_<mane::NdpGrownGraph>(m, "NdpGrownGraph")
+      .def_ro("weights", &mane::NdpGrownGraph::weights)
+      .def_ro("biases", &mane::NdpGrownGraph::biases)
+      .def_ro("node_states", &mane::NdpGrownGraph::node_states)
+      .def_ro("active_mask", &mane::NdpGrownGraph::active_mask)
+      .def_ro("node_counts", &mane::NdpGrownGraph::node_counts);
+
+  m.def("ndp_num_params", &mane::ndp_num_params, nb::arg("config"));
+  m.def("ndp_grow", &mane::ndp_grow, nb::arg("params"), nb::arg("config"), nb::arg("rng_key"));
+  m.def("ndp_forward", &mane::ndp_forward, nb::arg("grown"), nb::arg("obs"), nb::arg("config"));
+
+  nb::class_<mane::LifelongNdpConfig>(m, "LifelongNdpConfig")
+      .def(nb::init<>())
+      .def_rw("ndp", &mane::LifelongNdpConfig::ndp)
+      .def_rw("plasticity_hidden", &mane::LifelongNdpConfig::plasticity_hidden)
+      .def_rw("eta_scale", &mane::LifelongNdpConfig::eta_scale)
+      .def_rw("weight_clamp", &mane::LifelongNdpConfig::weight_clamp)
+      .def_rw("modulate_by_reward", &mane::LifelongNdpConfig::modulate_by_reward);
+
+  nb::class_<mane::LifelongNdpGrown>(m, "LifelongNdpGrown")
+      .def_ro("graph", &mane::LifelongNdpGrown::graph)
+      .def_ro("hebb_coeffs", &mane::LifelongNdpGrown::hebb_coeffs);
+
+  m.def("lifelong_ndp_num_params", &mane::lifelong_ndp_num_params, nb::arg("config"));
+  m.def(
+      "lifelong_ndp_grow",
+      &mane::lifelong_ndp_grow,
+      nb::arg("params"),
+      nb::arg("config"),
+      nb::arg("rng_key"));
+  m.def(
+      "lifelong_ndp_step",
+      &mane::lifelong_ndp_step,
+      nb::arg("weights"),
+      nb::arg("biases"),
+      nb::arg("active_mask"),
+      nb::arg("hebb_coeffs"),
+      nb::arg("obs"),
+      nb::arg("config"),
+      nb::arg("reward") = nb::none());
 }
