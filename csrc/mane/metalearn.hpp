@@ -296,4 +296,132 @@ HebbianEpisodeTrace hebbian_cartpole_record(
     float init_weight_scale = 0.15f,
     float weight_clamp = 4.0f);
 
+/// Out-of-Distribution (OOD) physics & perturbation specification for CartPole.
+struct CartPoleOodConfig {
+  float gravity = 9.8f;
+  float pole_length = 0.5f;
+  float mass_pole = 0.1f;
+  float force_left = 10.0f;
+  float force_right = 10.0f;
+  float wind_force = 0.0f;
+  float obs_noise_std = 0.0f;
+  float obs_theta_bias = 0.0f;
+  int perturb_step = 0;       // If > 0, start nominal ID and switch to OOD physics at this step
+  int flip_step = 0;          // If > 0, invert motor polarity at this step
+  bool start_flipped = false; // Start episode with inverted motor polarity (-1)
+  bool random_polarity = false; // Randomly sample +1/-1 polarity per episode (for meta-training)
+};
+
+/// Fused Metal GPU OOD rollout for Hebbian Plastic MLP (pure random birth weights).
+/// Returns `(mean_return (P,), post_perturb_return (P,))`.
+std::pair<mx::array, mx::array> hebbian_cartpole_ood_rollout(
+    const mx::array& hebb_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_episodes = 4,
+    int max_steps = 500,
+    float init_weight_scale = 0.15f,
+    float weight_clamp = 4.0f);
+
+/// Record a single OOD episode for a Hebbian Plastic MLP (CPU trace + live weight norms & W1 snapshots).
+HebbianEpisodeTrace hebbian_cartpole_ood_record(
+    const mx::array& hebb_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed = 0,
+    int max_steps = 500,
+    float init_weight_scale = 0.15f,
+    float weight_clamp = 4.0f);
+
+/// Parameter count for an apples-to-apples static 2-layer tanh MLP (4 -> H -> 2, no bias, same as plastic net).
+int static_cartpole_mlp_num_params(int hidden_dim);
+
+/// Fused Metal GPU OOD rollout for a Static Evolved MLP (exact same 4->H->2 tanh architecture & physics).
+/// Returns `(mean_return (P,), post_perturb_return (P,))`.
+std::pair<mx::array, mx::array> static_cartpole_ood_rollout(
+    const mx::array& static_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_episodes = 4,
+    int max_steps = 500);
+
+/// Record a single OOD episode for a Static Evolved MLP (returns same HebbianEpisodeTrace structure).
+HebbianEpisodeTrace static_cartpole_ood_record(
+    const mx::array& static_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed = 0,
+    int max_steps = 500);
+
+// ----------------------------------------------------------------------------
+// 6. Neuromodulated Lifetime Hebbian Plasticity (Multi-Trial OOD Adaptation)
+//    6D input [x, x_dot, theta, theta_dot, prev_action, prev_fail] -> H -> 3
+//    Output 0,1: actions; Output 2: endogenous neuromodulator m_t in [-1, 1]!
+//    Weights W1, W2 start random at birth and PERSIST across K trials so the
+//    agent adapts online to unseen OOD polarity flips, sensor bias, & damage!
+// ----------------------------------------------------------------------------
+
+int lifetime_hebbian_num_params(int hidden_dim);
+int lifetime_static_num_params(int hidden_dim);
+
+struct LifetimeEpisodeTrace {
+  mx::array trial_returns;   // (K,) float32 return per trial across the lifetime
+  mx::array states;          // (total_steps, 4) float32
+  mx::array trial_ids;       // (total_steps,) int32
+  mx::array neuromod;        // (total_steps,) float32 endogenous m_t
+  mx::array weight_norms;    // (total_steps, 2) float32 [||W1||_F, ||W2||_F]
+  mx::array w1_trial_end;    // (K, 6, H) float32 W1 snapshot at end of each trial
+  int total_steps = 0;
+};
+
+/// Fused Metal GPU multi-trial lifetime rollout for Neuromodulated ABCD Hebbian Plasticity.
+/// If `flip_trial > 0`, motor polarity flips abruptly starting at trial `flip_trial`!
+/// Returns `(mean_trial_return (P,), post_flip_trial_return (P,))`.
+std::pair<mx::array, mx::array> lifetime_hebbian_cartpole_rollout(
+    const mx::array& hebb_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_lifetimes = 4,
+    int num_trials = 6,
+    int max_steps = 400,
+    int flip_trial = 0,
+    float init_weight_scale = 0.15f,
+    float weight_clamp = 4.0f);
+
+/// Exact apples-to-apples Static MLP (6 -> H -> 2) multi-trial lifetime rollout.
+std::pair<mx::array, mx::array> lifetime_static_cartpole_rollout(
+    const mx::array& static_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_lifetimes = 4,
+    int num_trials = 6,
+    int max_steps = 400,
+    int flip_trial = 0);
+
+/// Record a full K-trial lifetime trace for Neuromodulated Hebbian Plasticity.
+LifetimeEpisodeTrace lifetime_hebbian_cartpole_record(
+    const mx::array& hebb_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed = 0,
+    int num_trials = 6,
+    int max_steps = 400,
+    int flip_trial = 0,
+    float init_weight_scale = 0.15f,
+    float weight_clamp = 4.0f);
+
+/// Record a full K-trial lifetime trace for Static Evolved MLP (same 6D inputs & OOD physics).
+LifetimeEpisodeTrace lifetime_static_cartpole_record(
+    const mx::array& static_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed = 0,
+    int num_trials = 6,
+    int max_steps = 400,
+    int flip_trial = 0);
+
 } // namespace mane

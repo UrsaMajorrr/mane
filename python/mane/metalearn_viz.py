@@ -423,7 +423,250 @@ def animate_metalearn_hebbian_and_opt(
     return out_path
 
 
+def animate_hebbian_ood_adaptation(
+    static_lt_trace: Any,
+    hebb_lt_trace: Any,
+    flip_trial: int,
+    ood_regime_names: Sequence[str],
+    static_scores: Sequence[float],
+    hebb_scores: Sequence[float],
+    output_path: str | Path,
+    *,
+    fps: int = 18,
+    hold_end: int = 22,
+) -> Path:
+    """Render 4-panel live Lifetime OOD Adaptation Showcase: Static MLP vs. Neuromodulated Hebbian Plasticity."""
+    plt, animation, patches = _require_mpl()
+    import matplotlib.gridspec as gridspec
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    s_states = np.asarray(static_lt_trace.states, dtype=np.float32)
+    s_tids = np.asarray(static_lt_trace.trial_ids, dtype=np.int32)
+    s_trets = np.asarray(static_lt_trace.trial_returns, dtype=np.float32)
+
+    h_states = np.asarray(hebb_lt_trace.states, dtype=np.float32)
+    h_tids = np.asarray(hebb_lt_trace.trial_ids, dtype=np.int32)
+    h_trets = np.asarray(hebb_lt_trace.trial_returns, dtype=np.float32)
+    h_mod = np.asarray(hebb_lt_trace.neuromod, dtype=np.float32)
+    h_norms = np.asarray(hebb_lt_trace.weight_norms, dtype=np.float32)
+    h_w1 = np.asarray(hebb_lt_trace.w1_trial_end, dtype=np.float32)  # (K, 6, H)
+
+    K = len(h_trets)
+    T = len(h_states)
+    stride = max(1, T // 110)
+    t_ids = list(range(0, T, stride))
+    if t_ids[-1] != T - 1:
+        t_ids.append(T - 1)
+    frame_ids = t_ids + [T - 1] * hold_end
+
+    # Precompute trial start step indices in h_states
+    trial_starts = []
+    for k in range(K):
+        m = np.where(h_tids == k)[0]
+        trial_starts.append(int(m[0]) if len(m) > 0 else T - 1)
+    flip_step_h = trial_starts[min(flip_trial, K - 1)] if flip_trial > 0 else -1
+
+    fig = plt.figure(figsize=(15.0, 8.6), facecolor=_BG)
+    gs = gridspec.GridSpec(2, 2, wspace=0.20, hspace=0.33, left=0.06, right=0.96, top=0.87, bottom=0.09)
+    ax_live = fig.add_subplot(gs[0, 0])
+    ax_tr = fig.add_subplot(gs[0, 1])
+    ax_bar = fig.add_subplot(gs[1, 0])
+    ax_w1 = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE OOD Lifetime Adaptation — Static Evolved MLP vs. Neuromodulated ABCD Hebbian Plasticity",
+        color=_FG,
+        fontsize=12.6,
+        fontweight="bold",
+        y=0.965,
+    )
+    sub = fig.text(0.5, 0.922, "", ha="center", va="center", color=_MUTED, fontsize=9.1)
+
+    def _draw_cart(ax, x_pos, theta, y_off, cart_col, pole_col, label_txt, alive: bool):
+        ax.axhline(y_off, color="#334155", lw=1.4)
+        cw, ch = 0.42, 0.20
+        alpha = 0.95 if alive else 0.40
+        ax.add_patch(
+            patches.FancyBboxPatch(
+                (x_pos - cw / 2, y_off + 0.02),
+                cw,
+                ch,
+                boxstyle="round,pad=0.015,rounding_size=0.04",
+                facecolor=cart_col,
+                edgecolor=_FG,
+                lw=1.1,
+                alpha=alpha,
+                zorder=4,
+            )
+        )
+        plen = 0.72
+        px = x_pos + plen * math.sin(float(theta))
+        py = y_off + ch + 0.02 + plen * math.cos(float(theta))
+        ax.plot([x_pos, px], [y_off + ch + 0.02, py], color=pole_col, lw=3.8, alpha=alpha, solid_capstyle="round", zorder=5)
+        ax.scatter([px], [py], s=32, color=pole_col, alpha=alpha, zorder=6)
+        ax.text(-2.45, y_off + 0.78, label_txt, color=cart_col if alive else _CORAL, fontsize=8.0, fontweight="bold")
+
+    def _draw(step_h: int):
+        cur_tr = int(h_tids[step_h])
+        in_flip = (flip_trial > 0) and (cur_tr >= flip_trial)
+        step_in_tr = step_h - trial_starts[cur_tr]
+
+        # Match Static MLP at the SAME trial & same step-within-trial!
+        s_tr_idx = np.where(s_tids == cur_tr)[0]
+        if len(s_tr_idx) > 0:
+            s_alive = step_in_tr < len(s_tr_idx)
+            s_i = int(s_tr_idx[min(step_in_tr, len(s_tr_idx) - 1)])
+            s_step_disp = min(step_in_tr + 1, len(s_tr_idx))
+        else:
+            s_alive = False
+            s_i = len(s_states) - 1
+            s_step_disp = 0
+
+        sub.set_text(
+            f"6-Trial Lifetime (Random Birth W, Zero Gradients)  •  Trial {cur_tr+1}/{K} "
+            f"({'⚡ INVERTED MOTORS (-1)' if in_flip else 'NORMAL MOTORS (+1)'})  •  "
+            f"Trial Return: Static={s_trets[cur_tr]:.0f} vs Hebbian={h_trets[cur_tr]:.0f}"
+        )
+
+        # Panel 1: Side-by-Side Live CartPole at current Trial
+        ax_live.clear()
+        ax_live.set_facecolor("#1c0d1f" if in_flip else _PANEL)
+        ax_live.axvline(-2.4, color=_CORAL, lw=1.0, ls="--", alpha=0.5)
+        ax_live.axvline(2.4, color=_CORAL, lw=1.0, ls="--", alpha=0.5)
+
+        h_lbl = f"Hebbian Plastic (Trial {cur_tr+1}): t={step_in_tr+1}  (End={h_trets[cur_tr]:.0f})"
+        s_lbl = (
+            f"Static MLP (Trial {cur_tr+1}): t={s_step_disp} "
+            f"{'(BALANCING)' if s_alive else f'— COLLAPSED @ {s_trets[cur_tr]:.0f}!'}"
+        )
+        _draw_cart(ax_live, float(h_states[step_h, 0]), float(h_states[step_h, 2]), 1.15, _EMERALD, _GOLD, h_lbl, True)
+        _draw_cart(ax_live, float(s_states[s_i, 0]), float(s_states[s_i, 2]), 0.0, _CORAL, _MUTED, s_lbl, s_alive)
+
+        banner = (
+            f"⚡ TRIAL {cur_tr+1}/{K}: OOD MOTOR POLARITY INVERTED! ⚡"
+            if in_flip
+            else f"TRIAL {cur_tr+1}/{K}: NOMINAL POLARITY (+1)"
+        )
+        ax_live.text(
+            0.0,
+            2.30,
+            banner,
+            ha="center",
+            va="center",
+            color=_GOLD if in_flip else _CYAN,
+            fontsize=8.5,
+            fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.25", fc="#3b0764" if in_flip else _BG, ec=_GOLD if in_flip else _CYAN, lw=1.1),
+        )
+        ax_live.set_xlim(-2.6, 2.6)
+        ax_live.set_ylim(-0.15, 2.52)
+        ax_live.set_xticks([])
+        ax_live.set_yticks([])
+        ax_live.set_title(
+            "Live Multi-Trial OOD Shock (Weights Persist Across Trials)",
+            color=_GOLD if in_flip else _CYAN,
+            fontsize=9.5,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_live.spines.values():
+            sp.set_color(_GOLD if in_flip else _CYAN)
+            sp.set_linewidth(1.5 if in_flip else 1.2)
+
+        # Panel 2: Trial-by-Trial Recovery Curve Across Lifetime
+        ax_tr.clear()
+        ax_tr.set_facecolor(_PANEL)
+        tr_xs = np.arange(1, K + 1)
+        ax_tr.plot(tr_xs[: cur_tr + 1], s_trets[: cur_tr + 1], color=_CORAL, lw=2.3, marker="o", ms=6, label="Static Evolved MLP")
+        ax_tr.plot(tr_xs[: cur_tr + 1], h_trets[: cur_tr + 1], color=_EMERALD, lw=2.6, marker="^", ms=6.5, label="Neuromodulated Hebbian")
+        if flip_trial > 0:
+            ax_tr.axvline(flip_trial + 0.5, color=_GOLD, lw=1.8, ls="--", label=f"Motors Flip @ Trial {flip_trial+1}")
+            ax_tr.axvspan(flip_trial + 0.5, K + 0.4, color=_GOLD, alpha=0.08)
+        ax_tr.set_xlim(0.7, K + 0.3)
+        ax_tr.set_ylim(0, max(430.0, float(np.max(h_trets)) * 1.10))
+        ax_tr.set_xticks(tr_xs)
+        ax_tr.set_xticklabels([f"T{k}" for k in tr_xs], color=_FG, fontsize=8.3, fontweight="bold")
+        ax_tr.set_xlabel("Consecutive Lifetime Trial (Zero Gradient Updates)", color=_MUTED, fontsize=8.2)
+        ax_tr.set_ylabel("Episode Return (Max 400)", color=_MUTED, fontsize=8.2)
+        ax_tr.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_tr.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_tr.legend(loc="lower left", fontsize=7.6, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_tr.set_title(
+            f"Online Lifetime Recovery Across Sudden Motor Inversion (||W1||={h_norms[step_h,0]:.1f}, m_t={h_mod[step_h]:+.2f})",
+            color=_VIOLET,
+            fontsize=9.1,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_tr.spines.values():
+            sp.set_color(_VIOLET)
+            sp.set_linewidth(1.2)
+
+        # Panel 3: Grouped Bar Chart Across All OOD Regimes (24 Fresh Random-Birth Lifetimes)
+        ax_bar.clear()
+        ax_bar.set_facecolor(_PANEL)
+        xs = np.arange(len(ood_regime_names))
+        w = 0.35
+        ax_bar.bar(xs - w / 2, static_scores, width=w, color=_CORAL, alpha=0.90, label="Static Meta-Trained MLP")
+        ax_bar.bar(xs + w / 2, hebb_scores, width=w, color=_EMERALD, alpha=0.95, label="Neuromodulated Hebbian")
+        for i in range(len(xs)):
+            ax_bar.text(xs[i] + w / 2, hebb_scores[i] + 8, f"{hebb_scores[i]:.0f}", ha="center", color=_EMERALD, fontsize=7.2, fontweight="bold")
+            ax_bar.text(xs[i] - w / 2, static_scores[i] + 8, f"{static_scores[i]:.0f}", ha="center", color=_CORAL, fontsize=7.2)
+        ax_bar.set_xticks(xs)
+        ax_bar.set_xticklabels(ood_regime_names, color=_FG, fontsize=7.3, fontweight="bold")
+        ax_bar.set_ylim(0, 455)
+        ax_bar.set_ylabel("Adapted Return (Late Trials, Max 400)", color=_MUTED, fontsize=8.2)
+        ax_bar.grid(True, axis="y", color=_GRID, alpha=0.65, lw=0.7)
+        ax_bar.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_bar.legend(loc="upper right", fontsize=7.4, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_bar.set_title(
+            "Zero-Shot OOD Adaptation Suite (24 Lifetimes Each, Unseen Physics Combos)",
+            color=_EMERALD,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_bar.spines.values():
+            sp.set_color(_EMERALD)
+            sp.set_linewidth(1.2)
+
+        # Panel 4: Live Plastic Weight Matrix W1 (6 x H) Rewiring Across Trials
+        ax_w1.clear()
+        ax_w1.set_facecolor(_PANEL)
+        w_cur = h_w1[cur_tr]
+        ax_w1.imshow(w_cur, aspect="auto", cmap="coolwarm", vmin=-3.5, vmax=3.5, interpolation="nearest")
+        ax_w1.set_yticks(range(6))
+        ax_w1.set_yticklabels(["x", "x_dot", "θ", "θ_dot", "a_{t-1}", "fail"], color=_FG, fontsize=8.0, fontweight="bold")
+        diff_from_pre = (
+            float(np.linalg.norm(w_cur - h_w1[max(0, flip_trial - 1)])) if (flip_trial > 0 and cur_tr >= flip_trial) else 0.0
+        )
+        ax_w1.set_xlabel(
+            f"Hidden Neuron j  |  Synaptic Rewiring vs Pre-Flip: ||ΔW1||_F = {diff_from_pre:.2f}",
+            color=_MUTED,
+            fontsize=8.1,
+        )
+        ax_w1.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_w1.set_title(
+            f"Self-Rewiring Synaptic Matrix W1 @ End of Trial {cur_tr+1} ({'Inverted' if in_flip else 'Normal'})",
+            color=_GOLD,
+            fontsize=9.2,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_w1.spines.values():
+            sp.set_color(_GOLD)
+            sp.set_linewidth(1.2)
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, interval=1000 // fps)
+    anim.save(str(out_path), writer="pillow", fps=fps, dpi=110)
+    plt.close(fig)
+    return out_path
+
+
 __all__ = [
+    "animate_hebbian_ood_adaptation",
     "animate_metalearn_hebbian_and_opt",
     "animate_metalearn_loss_act_pbt",
 ]

@@ -1222,4 +1222,1167 @@ HebbianEpisodeTrace hebbian_cartpole_record(
   return tr;
 }
 
+// ============================================================================
+// 5. OOD CartPole Physics & Apples-to-Apples Static vs. Hebbian Metal Kernels
+// ============================================================================
+
+int static_cartpole_mlp_num_params(int hidden_dim) {
+  return 4 * hidden_dim + hidden_dim * 2;
+}
+
+namespace {
+
+static constexpr const char* kCartPoleOodUnifiedMetalSource = R"(
+  uint tid = thread_position_in_grid.x;
+  uint P = uint(meta[0]);
+  uint E = uint(meta[1]);
+  uint H = uint(meta[2]);
+  uint max_steps = uint(meta[3]);
+  uint perturb_step = uint(meta[4]);
+  uint flip_step = uint(meta[5]);
+  uint D = uint(meta[6]);
+  uint is_plastic = uint(meta[7]);
+  uint start_flipped = uint(meta[8]);
+  uint random_polarity = uint(meta[9]);
+
+  float ood_gravity = fmeta[0];
+  float ood_length = fmeta[1];
+  float ood_masspole = fmeta[2];
+  float ood_f_left = fmeta[3];
+  float ood_f_right = fmeta[4];
+  float ood_wind = fmeta[5];
+  float ood_noise = fmeta[6];
+  float ood_theta_bias = fmeta[7];
+  float init_scale = fmeta[8];
+  float w_clamp = fmeta[9];
+
+  if (tid >= P * E) return;
+  uint p_idx = tid / E;
+  uint e_idx = tid % E;
+
+  // Deterministic PRNG: identical initial state across static & plastic for identical seed!
+  uint s = rng_key[0] ^ (rng_key[1] * 2654435761u) ^ (e_idx * 2246822519u) ^ (p_idx * 3266489917u) ^ 0x9e3779b9u;
+  float _ru = 0.0f;
+  #define OOD_NEXT_U(dst) do { \
+    s = s * 747796405u + 2891336453u; \
+    uint _w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; \
+    dst = float(((_w >> 22u) ^ _w) & 0x00FFFFFFu) / 16777216.0f; \
+  } while (0)
+
+  OOD_NEXT_U(_ru); float x = (_ru - 0.5f) * 0.1f;
+  OOD_NEXT_U(_ru); float x_dot = (_ru - 0.5f) * 0.1f;
+  OOD_NEXT_U(_ru); float theta = (_ru - 0.5f) * 0.1f;
+  OOD_NEXT_U(_ru); float theta_dot = (_ru - 0.5f) * 0.1f;
+
+  float polarity = (start_flipped != 0u) ? -1.0f : 1.0f;
+  if (random_polarity != 0u) {
+    // Alternate polarity deterministically across episodes (half +1, half -1)
+    polarity = ((e_idx & 1u) == 0u) ? 1.0f : -1.0f;
+  }
+
+  float W1[128];
+  float W2[64];
+  float h_act[32];
+
+  uint n_w1 = 4u * H;
+  uint n_w2 = H * 2u;
+  uint base = p_idx * D;
+
+  if (is_plastic != 0u) {
+    for (uint i = 0; i < n_w1; ++i) {
+      OOD_NEXT_U(_ru);
+      W1[i] = (_ru * 2.0f - 1.0f) * init_scale;
+    }
+    for (uint i = 0; i < n_w2; ++i) {
+      OOD_NEXT_U(_ru);
+      W2[i] = (_ru * 2.0f - 1.0f) * init_scale;
+    }
+  } else {
+    for (uint i = 0; i < n_w1; ++i) W1[i] = params[base + i];
+    for (uint i = 0; i < n_w2; ++i) W2[i] = params[base + n_w1 + i];
+  }
+
+  const float masscart = 1.0f;
+  const float tau = 0.02f;
+  const float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f;
+  const float x_thresh = 2.4f;
+
+  float total_ret = 0.0f;
+  float post_ret = 0.0f;
+  uint shock_step = (perturb_step > 0u) ? perturb_step : flip_step;
+
+  for (uint step = 0; step < max_steps; ++step) {
+    bool ood_active = (perturb_step == 0u) || (step >= perturb_step);
+    float gravity = ood_active ? ood_gravity : 9.8f;
+    float length = ood_active ? ood_length : 0.5f;
+    float masspole = ood_active ? ood_masspole : 0.1f;
+    float f_left = ood_active ? ood_f_left : 10.0f;
+    float f_right = ood_active ? ood_f_right : 10.0f;
+    float wind = ood_active ? ood_wind : 0.0f;
+    float noise = ood_active ? ood_noise : 0.0f;
+    float th_bias = ood_active ? ood_theta_bias : 0.0f;
+
+    float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+    if (noise > 0.0f) {
+      float u1, u2, u3, u4;
+      OOD_NEXT_U(u1); OOD_NEXT_U(u2); OOD_NEXT_U(u3); OOD_NEXT_U(u4);
+      n0 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+      n1 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+      OOD_NEXT_U(u1); OOD_NEXT_U(u2); OOD_NEXT_U(u3); OOD_NEXT_U(u4);
+      n2 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+      n3 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+    }
+
+    float inp[4] = {
+      x * 0.5f + n0,
+      x_dot * 0.5f + n1,
+      (theta + th_bias) * 4.0f + n2,
+      theta_dot * 0.5f + n3
+    };
+
+    for (uint j = 0; j < H; ++j) {
+      float acc = 0.0f;
+      for (uint i = 0; i < 4u; ++i) acc += inp[i] * W1[i * H + j];
+      h_act[j] = tanh(acc);
+    }
+
+    float out0 = 0.0f, out1 = 0.0f;
+    for (uint j = 0; j < H; ++j) {
+      out0 += h_act[j] * W2[j * 2u + 0u];
+      out1 += h_act[j] * W2[j * 2u + 1u];
+    }
+    float o_act[2] = { tanh(out0), tanh(out1) };
+
+    if (is_plastic != 0u) {
+      for (uint i = 0; i < 4u; ++i) {
+        float pre = inp[i];
+        for (uint j = 0; j < H; ++j) {
+          uint idx = i * H + j;
+          uint off = base + idx * 5u;
+          float post = h_act[j];
+          float dw = (params[off + 4u] * 0.1f) * (
+              params[off + 0u] * pre * post +
+              params[off + 1u] * pre +
+              params[off + 2u] * post +
+              params[off + 3u]);
+          W1[idx] = clamp(W1[idx] + dw, -w_clamp, w_clamp);
+        }
+      }
+      for (uint j = 0; j < H; ++j) {
+        float pre = h_act[j];
+        for (uint k = 0; k < 2u; ++k) {
+          uint idx = j * 2u + k;
+          uint off = base + (n_w1 + idx) * 5u;
+          float post = o_act[k];
+          float dw = (params[off + 4u] * 0.1f) * (
+              params[off + 0u] * pre * post +
+              params[off + 1u] * pre +
+              params[off + 2u] * post +
+              params[off + 3u]);
+          W2[idx] = clamp(W2[idx] + dw, -w_clamp, w_clamp);
+        }
+      }
+    }
+
+    float eff_pol = polarity;
+    if (flip_step > 0u && step >= flip_step) eff_pol = -eff_pol;
+    float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+    float dir = cmd * eff_pol;
+    float force = ((dir > 0.0f) ? f_right : -f_left) + wind;
+
+    float total_mass = masspole + masscart;
+    float polemass_length = masspole * length;
+    float costheta = cos(theta);
+    float sintheta = sin(theta);
+    float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+    float thetaacc = (gravity * sintheta - costheta * temp) /
+        (length * (4.0f / 3.0f - masspole * costheta * costheta / total_mass));
+    float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+
+    x += tau * x_dot;
+    x_dot += tau * xacc;
+    theta += tau * theta_dot;
+    theta_dot += tau * thetaacc;
+
+    total_ret += 1.0f;
+    if (shock_step > 0u && step >= shock_step) post_ret += 1.0f;
+
+    if (fabs(x) > x_thresh || fabs(theta) > theta_thresh) break;
+  }
+  #undef OOD_NEXT_U
+
+  ep_returns[tid] = total_ret;
+  ep_post[tid] = post_ret;
+)";
+
+mx::fast::CustomKernelFunction& get_cartpole_ood_kernel() {
+  static auto kernel = mx::fast::metal_kernel(
+      "mane_cartpole_ood_unified",
+      {"params", "rng_key", "meta", "fmeta"},
+      {"ep_returns", "ep_post"},
+      kCartPoleOodUnifiedMetalSource);
+  return kernel;
+}
+
+std::pair<mx::array, mx::array> cartpole_ood_rollout_impl(
+    const mx::array& params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_episodes,
+    int max_steps,
+    bool is_plastic,
+    float init_weight_scale,
+    float weight_clamp) {
+  if (hidden_dim < 1 || hidden_dim > 32) {
+    throw std::invalid_argument("cartpole_ood_rollout: hidden_dim must be in [1, 32]");
+  }
+  mx::array prm = mx::astype(params, mx::float32);
+  bool was_1d = (prm.ndim() == 1);
+  if (was_1d) prm = mx::expand_dims(prm, 0);
+  const int P = prm.shape(0);
+  const int D = prm.shape(1);
+  const int expected_D = is_plastic ? hebbian_mlp_num_params(4, hidden_dim, 2)
+                                    : static_cartpole_mlp_num_params(hidden_dim);
+  if (D != expected_D) {
+    throw std::invalid_argument(
+        "cartpole_ood_rollout: expected D=" + std::to_string(expected_D) +
+        ", got " + std::to_string(D));
+  }
+
+  mx::array key = mx::reshape(mx::astype(rng_key, mx::uint32), {2});
+  if (mx::default_device() == mx::Device::gpu) {
+    std::vector<int32_t> meta_v = {
+        P, num_episodes, hidden_dim, max_steps, ood.perturb_step, ood.flip_step,
+        D, is_plastic ? 1 : 0, ood.start_flipped ? 1 : 0, ood.random_polarity ? 1 : 0};
+    std::vector<float> fmeta_v = {
+        ood.gravity, ood.pole_length, ood.mass_pole, ood.force_left, ood.force_right,
+        ood.wind_force, ood.obs_noise_std, ood.obs_theta_bias, init_weight_scale, weight_clamp};
+    mx::array meta(meta_v.data(), {10}, mx::int32);
+    mx::array fmeta(fmeta_v.data(), {10}, mx::float32);
+    const int total_threads = P * num_episodes;
+    auto& kernel = get_cartpole_ood_kernel();
+    auto outs = kernel(
+        {prm, key, meta, fmeta},
+        {{total_threads}, {total_threads}},
+        {mx::float32, mx::float32},
+        {total_threads, 1, 1},
+        {std::min(256, total_threads), 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+    mx::array ep_ret = mx::reshape(outs[0], {P, num_episodes});
+    mx::array ep_post = mx::reshape(outs[1], {P, num_episodes});
+    mx::array mean_ret = mx::mean(ep_ret, 1);
+    mx::array mean_post = mx::mean(ep_post, 1);
+    if (was_1d) return {mx::squeeze(mean_ret, 0), mx::squeeze(mean_post, 0)};
+    return {mean_ret, mean_post};
+  }
+
+  // Exact CPU fallback matching Metal kernel step-for-step
+  mx::eval(prm, key);
+  const float* pptr = prm.data<float>();
+  const uint32_t* kptr = key.data<uint32_t>();
+  std::vector<float> mean_rets(P, 0.0f), mean_posts(P, 0.0f);
+
+  const int H = hidden_dim;
+  const int n_w1 = 4 * H, n_w2 = H * 2;
+  std::vector<float> W1(n_w1), W2(n_w2), h_act(H);
+  constexpr float masscart = 1.0f, tau = 0.02f;
+  constexpr float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f, x_thresh = 2.4f;
+  const int shock_step = (ood.perturb_step > 0) ? ood.perturb_step : ood.flip_step;
+
+  for (int p = 0; p < P; ++p) {
+    const float* base = pptr + static_cast<size_t>(p) * D;
+    float sum_r = 0.0f, sum_post = 0.0f;
+    for (int e = 0; e < num_episodes; ++e) {
+      uint32_t s = kptr[0] ^ (kptr[1] * 2654435761u) ^ (static_cast<uint32_t>(e) * 2246822519u) ^
+                   (static_cast<uint32_t>(p) * 3266489917u) ^ 0x9e3779b9u;
+      float x = (hebb_rand_u(s) - 0.5f) * 0.1f;
+      float x_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+      float theta = (hebb_rand_u(s) - 0.5f) * 0.1f;
+      float theta_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+
+      float polarity = ood.start_flipped ? -1.0f : 1.0f;
+      if (ood.random_polarity) polarity = ((e & 1) == 0) ? 1.0f : -1.0f;
+
+      if (is_plastic) {
+        for (int i = 0; i < n_w1; ++i) W1[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+        for (int i = 0; i < n_w2; ++i) W2[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+      } else {
+        for (int i = 0; i < n_w1; ++i) W1[i] = base[i];
+        for (int i = 0; i < n_w2; ++i) W2[i] = base[n_w1 + i];
+      }
+
+      float ep_r = 0.0f, ep_p = 0.0f;
+      for (int step = 0; step < max_steps; ++step) {
+        bool ood_active = (ood.perturb_step == 0) || (step >= ood.perturb_step);
+        float gravity = ood_active ? ood.gravity : 9.8f;
+        float length = ood_active ? ood.pole_length : 0.5f;
+        float masspole = ood_active ? ood.mass_pole : 0.1f;
+        float f_left = ood_active ? ood.force_left : 10.0f;
+        float f_right = ood_active ? ood.force_right : 10.0f;
+        float wind = ood_active ? ood.wind_force : 0.0f;
+        float noise = ood_active ? ood.obs_noise_std : 0.0f;
+        float th_bias = ood_active ? ood.obs_theta_bias : 0.0f;
+
+        float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+        if (noise > 0.0f) {
+          float u1 = hebb_rand_u(s), u2 = hebb_rand_u(s), u3 = hebb_rand_u(s), u4 = hebb_rand_u(s);
+          n0 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+          n1 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+          u1 = hebb_rand_u(s); u2 = hebb_rand_u(s); u3 = hebb_rand_u(s); u4 = hebb_rand_u(s);
+          n2 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+          n3 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+        }
+        float inp[4] = {x * 0.5f + n0, x_dot * 0.5f + n1, (theta + th_bias) * 4.0f + n2, theta_dot * 0.5f + n3};
+
+        for (int j = 0; j < H; ++j) {
+          float acc = 0.0f;
+          for (int i = 0; i < 4; ++i) acc += inp[i] * W1[i * H + j];
+          h_act[j] = std::tanh(acc);
+        }
+        float out0 = 0.0f, out1 = 0.0f;
+        for (int j = 0; j < H; ++j) {
+          out0 += h_act[j] * W2[j * 2 + 0];
+          out1 += h_act[j] * W2[j * 2 + 1];
+        }
+        float o_act[2] = {std::tanh(out0), std::tanh(out1)};
+
+        if (is_plastic) {
+          for (int i = 0; i < 4; ++i) {
+            float pre = inp[i];
+            for (int j = 0; j < H; ++j) {
+              int idx = i * H + j;
+              const float* c = base + idx * 5;
+              float dw = (c[4] * 0.1f) * (c[0] * pre * h_act[j] + c[1] * pre + c[2] * h_act[j] + c[3]);
+              W1[idx] = clampf(W1[idx] + dw, -weight_clamp, weight_clamp);
+            }
+          }
+          for (int j = 0; j < H; ++j) {
+            float pre = h_act[j];
+            for (int k = 0; k < 2; ++k) {
+              int idx = j * 2 + k;
+              const float* c = base + (n_w1 + idx) * 5;
+              float dw = (c[4] * 0.1f) * (c[0] * pre * o_act[k] + c[1] * pre + c[2] * o_act[k] + c[3]);
+              W2[idx] = clampf(W2[idx] + dw, -weight_clamp, weight_clamp);
+            }
+          }
+        }
+
+        float eff_pol = polarity;
+        if (ood.flip_step > 0 && step >= ood.flip_step) eff_pol = -eff_pol;
+        float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+        float dir = cmd * eff_pol;
+        float force = ((dir > 0.0f) ? f_right : -f_left) + wind;
+
+        float total_mass = masspole + masscart;
+        float polemass_length = masspole * length;
+        float costheta = std::cos(theta), sintheta = std::sin(theta);
+        float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+        float thetaacc = (gravity * sintheta - costheta * temp) /
+                         (length * (4.0f / 3.0f - masspole * costheta * costheta / total_mass));
+        float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+        x += tau * x_dot; x_dot += tau * xacc;
+        theta += tau * theta_dot; theta_dot += tau * thetaacc;
+
+        ep_r += 1.0f;
+        if (shock_step > 0 && step >= shock_step) ep_p += 1.0f;
+        if (std::fabs(x) > x_thresh || std::fabs(theta) > theta_thresh) break;
+      }
+      sum_r += ep_r;
+      sum_post += ep_p;
+    }
+    mean_rets[p] = sum_r / static_cast<float>(num_episodes);
+    mean_posts[p] = sum_post / static_cast<float>(num_episodes);
+  }
+  mx::array mr(mean_rets.data(), {P}, mx::float32);
+  mx::array mp(mean_posts.data(), {P}, mx::float32);
+  if (was_1d) return {mx::squeeze(mr, 0), mx::squeeze(mp, 0)};
+  return {mr, mp};
+}
+
+HebbianEpisodeTrace cartpole_ood_record_impl(
+    const mx::array& params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int max_steps,
+    bool is_plastic,
+    float init_weight_scale,
+    float weight_clamp) {
+  mx::array prm = mx::reshape(mx::astype(params_1d, mx::float32), {-1});
+  mx::eval(prm);
+  const int expected_D = is_plastic ? hebbian_mlp_num_params(4, hidden_dim, 2)
+                                    : static_cartpole_mlp_num_params(hidden_dim);
+  if (prm.shape(0) != expected_D) {
+    throw std::invalid_argument("cartpole_ood_record: parameter dimension mismatch");
+  }
+  const float* base = prm.data<float>();
+  const int H = hidden_dim;
+  const int n_w1 = 4 * H, n_w2 = H * 2;
+  std::vector<float> W1(n_w1), W2(n_w2), h_act(H);
+
+  uint32_t s = static_cast<uint32_t>(seed ^ 0x9e3779b97f4a7c15ULL);
+  if (s == 0) s = 1;
+  float x = (hebb_rand_u(s) - 0.5f) * 0.1f;
+  float x_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+  float theta = (hebb_rand_u(s) - 0.5f) * 0.1f;
+  float theta_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+
+  float polarity = ood.start_flipped ? -1.0f : 1.0f;
+
+  if (is_plastic) {
+    for (int i = 0; i < n_w1; ++i) W1[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+    for (int i = 0; i < n_w2; ++i) W2[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+  } else {
+    for (int i = 0; i < n_w1; ++i) W1[i] = base[i];
+    for (int i = 0; i < n_w2; ++i) W2[i] = base[n_w1 + i];
+  }
+
+  std::vector<float> states_buf, norms_buf, w1_snaps;
+  int snap_stride = std::max(1, max_steps / 50);
+  constexpr float masscart = 1.0f, tau = 0.02f;
+  constexpr float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f, x_thresh = 2.4f;
+
+  int steps = 0;
+  for (int step = 0; step < max_steps; ++step) {
+    states_buf.push_back(x); states_buf.push_back(x_dot);
+    states_buf.push_back(theta); states_buf.push_back(theta_dot);
+    float n1 = 0.0f, n2 = 0.0f;
+    for (float w : W1) n1 += w * w;
+    for (float w : W2) n2 += w * w;
+    norms_buf.push_back(std::sqrt(n1));
+    norms_buf.push_back(std::sqrt(n2));
+    if (step % snap_stride == 0) w1_snaps.insert(w1_snaps.end(), W1.begin(), W1.end());
+
+    bool ood_active = (ood.perturb_step == 0) || (step >= ood.perturb_step);
+    float gravity = ood_active ? ood.gravity : 9.8f;
+    float length = ood_active ? ood.pole_length : 0.5f;
+    float masspole = ood_active ? ood.mass_pole : 0.1f;
+    float f_left = ood_active ? ood.force_left : 10.0f;
+    float f_right = ood_active ? ood.force_right : 10.0f;
+    float wind = ood_active ? ood.wind_force : 0.0f;
+    float noise = ood_active ? ood.obs_noise_std : 0.0f;
+    float th_bias = ood_active ? ood.obs_theta_bias : 0.0f;
+
+    float n0 = 0.0f, n1n = 0.0f, n2n = 0.0f, n3 = 0.0f;
+    if (noise > 0.0f) {
+      float u1 = hebb_rand_u(s), u2 = hebb_rand_u(s), u3 = hebb_rand_u(s), u4 = hebb_rand_u(s);
+      n0 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+      n1n = (u3 + u4 - 1.0f) * 1.73205f * noise;
+      u1 = hebb_rand_u(s); u2 = hebb_rand_u(s); u3 = hebb_rand_u(s); u4 = hebb_rand_u(s);
+      n2n = (u1 + u2 - 1.0f) * 1.73205f * noise;
+      n3 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+    }
+    float inp[4] = {x * 0.5f + n0, x_dot * 0.5f + n1n, (theta + th_bias) * 4.0f + n2n, theta_dot * 0.5f + n3};
+
+    for (int j = 0; j < H; ++j) {
+      float acc = 0.0f;
+      for (int i = 0; i < 4; ++i) acc += inp[i] * W1[i * H + j];
+      h_act[j] = std::tanh(acc);
+    }
+    float out0 = 0.0f, out1 = 0.0f;
+    for (int j = 0; j < H; ++j) {
+      out0 += h_act[j] * W2[j * 2 + 0];
+      out1 += h_act[j] * W2[j * 2 + 1];
+    }
+    float o_act[2] = {std::tanh(out0), std::tanh(out1)};
+
+    if (is_plastic) {
+      for (int i = 0; i < 4; ++i) {
+        float pre = inp[i];
+        for (int j = 0; j < H; ++j) {
+          int idx = i * H + j;
+          const float* c = base + idx * 5;
+          float dw = (c[4] * 0.1f) * (c[0] * pre * h_act[j] + c[1] * pre + c[2] * h_act[j] + c[3]);
+          W1[idx] = clampf(W1[idx] + dw, -weight_clamp, weight_clamp);
+        }
+      }
+      for (int j = 0; j < H; ++j) {
+        float pre = h_act[j];
+        for (int k = 0; k < 2; ++k) {
+          int idx = j * 2 + k;
+          const float* c = base + (n_w1 + idx) * 5;
+          float dw = (c[4] * 0.1f) * (c[0] * pre * o_act[k] + c[1] * pre + c[2] * o_act[k] + c[3]);
+          W2[idx] = clampf(W2[idx] + dw, -weight_clamp, weight_clamp);
+        }
+      }
+    }
+
+    float eff_pol = polarity;
+    if (ood.flip_step > 0 && step >= ood.flip_step) eff_pol = -eff_pol;
+    float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+    float dir = cmd * eff_pol;
+    float force = ((dir > 0.0f) ? f_right : -f_left) + wind;
+
+    float total_mass = masspole + masscart;
+    float polemass_length = masspole * length;
+    float costheta = std::cos(theta), sintheta = std::sin(theta);
+    float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+    float thetaacc = (gravity * sintheta - costheta * temp) /
+                     (length * (4.0f / 3.0f - masspole * costheta * costheta / total_mass));
+    float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+    x += tau * x_dot; x_dot += tau * xacc;
+    theta += tau * theta_dot; theta_dot += tau * thetaacc;
+    ++steps;
+    if (std::fabs(x) > x_thresh || std::fabs(theta) > theta_thresh) break;
+  }
+
+  int n_snaps = static_cast<int>(w1_snaps.size()) / n_w1;
+  return HebbianEpisodeTrace{
+      mx::array(states_buf.data(), {steps, 4}, mx::float32),
+      mx::array(norms_buf.data(), {steps, 2}, mx::float32),
+      mx::array(w1_snaps.data(), {std::max(1, n_snaps), 4, H}, mx::float32),
+      static_cast<float>(steps),
+      steps,
+  };
+}
+
+} // namespace
+
+std::pair<mx::array, mx::array> hebbian_cartpole_ood_rollout(
+    const mx::array& hebb_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_episodes,
+    int max_steps,
+    float init_weight_scale,
+    float weight_clamp) {
+  return cartpole_ood_rollout_impl(
+      hebb_params, hidden_dim, ood, rng_key, num_episodes, max_steps, true, init_weight_scale, weight_clamp);
+}
+
+HebbianEpisodeTrace hebbian_cartpole_ood_record(
+    const mx::array& hebb_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int max_steps,
+    float init_weight_scale,
+    float weight_clamp) {
+  return cartpole_ood_record_impl(
+      hebb_params_1d, hidden_dim, ood, seed, max_steps, true, init_weight_scale, weight_clamp);
+}
+
+std::pair<mx::array, mx::array> static_cartpole_ood_rollout(
+    const mx::array& static_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_episodes,
+    int max_steps) {
+  return cartpole_ood_rollout_impl(
+      static_params, hidden_dim, ood, rng_key, num_episodes, max_steps, false, 0.0f, 4.0f);
+}
+
+HebbianEpisodeTrace static_cartpole_ood_record(
+    const mx::array& static_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int max_steps) {
+  return cartpole_ood_record_impl(
+      static_params_1d, hidden_dim, ood, seed, max_steps, false, 0.0f, 4.0f);
+}
+
+// ============================================================================
+// 6. Neuromodulated Lifetime Hebbian Plasticity (Multi-Trial OOD Adaptation)
+// ============================================================================
+
+int lifetime_hebbian_num_params(int hidden_dim) {
+  return 5 * (6 * hidden_dim + hidden_dim * 3);
+}
+
+int lifetime_static_num_params(int hidden_dim) {
+  return 6 * hidden_dim + hidden_dim * 2;
+}
+
+namespace {
+
+static constexpr const char* kLifetimeCartPoleMetalSource = R"(
+  uint tid = thread_position_in_grid.x;
+  uint P = uint(meta[0]);
+  uint L = uint(meta[1]);
+  uint K = uint(meta[2]);
+  uint H = uint(meta[3]);
+  uint max_steps = uint(meta[4]);
+  uint flip_trial = uint(meta[5]);
+  uint D = uint(meta[6]);
+  uint is_plastic = uint(meta[7]);
+  uint start_flipped = uint(meta[8]);
+  uint random_polarity = uint(meta[9]);
+
+  float gravity = fmeta[0];
+  float length = fmeta[1];
+  float masspole = fmeta[2];
+  float f_left = fmeta[3];
+  float f_right = fmeta[4];
+  float wind = fmeta[5];
+  float noise = fmeta[6];
+  float th_bias = fmeta[7];
+  float init_scale = fmeta[8];
+  float w_clamp = fmeta[9];
+
+  if (tid >= P * L) return;
+  uint p_idx = tid / L;
+  uint l_idx = tid % L;
+
+  uint s = rng_key[0] ^ (rng_key[1] * 2654435761u) ^ (l_idx * 2246822519u) ^ (p_idx * 3266489917u) ^ 0x517cc1b7u;
+  float _ru = 0.0f;
+  #define LT_NEXT_U(dst) do { \
+    s = s * 747796405u + 2891336453u; \
+    uint _w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; \
+    dst = float(((_w >> 22u) ^ _w) & 0x00FFFFFFu) / 16777216.0f; \
+  } while (0)
+
+  // Max H = 20 -> W1: 6*20=120, W2: 20*3=60
+  float W1[120];
+  float W2[60];
+  float h_act[20];
+  uint n_w1 = 6u * H;
+  uint n_out = (is_plastic != 0u) ? 3u : 2u;
+  uint n_w2 = H * n_out;
+  uint base = p_idx * D;
+
+  if (is_plastic != 0u) {
+    for (uint i = 0; i < n_w1; ++i) { LT_NEXT_U(_ru); W1[i] = (_ru * 2.0f - 1.0f) * init_scale; }
+    for (uint i = 0; i < n_w2; ++i) { LT_NEXT_U(_ru); W2[i] = (_ru * 2.0f - 1.0f) * init_scale; }
+  } else {
+    for (uint i = 0; i < n_w1; ++i) W1[i] = params[base + i];
+    for (uint i = 0; i < n_w2; ++i) W2[i] = params[base + n_w1 + i];
+  }
+
+  float base_pol = (start_flipped != 0u) ? -1.0f : 1.0f;
+  if (random_polarity != 0u) {
+    base_pol = ((l_idx & 1u) == 0u) ? 1.0f : -1.0f;
+  }
+
+  const float masscart = 1.0f;
+  const float total_mass = masspole + masscart;
+  const float polemass_length = masspole * length;
+  const float tau = 0.02f;
+  const float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f;
+  const float x_thresh = 2.4f;
+
+  float total_ret = 0.0f;
+  float post_ret = 0.0f;
+  float post_trials = 0.0f;
+  float prev_fail = 0.0f;
+
+  for (uint tr = 0; tr < K; ++tr) {
+    LT_NEXT_U(_ru); float x = (_ru - 0.5f) * 0.1f;
+    LT_NEXT_U(_ru); float x_dot = (_ru - 0.5f) * 0.1f;
+    LT_NEXT_U(_ru); float theta = (_ru - 0.5f) * 0.1f;
+    LT_NEXT_U(_ru); float theta_dot = (_ru - 0.5f) * 0.1f;
+    float prev_act = 0.0f;
+
+    float eff_pol = base_pol;
+    if (flip_trial > 0u && tr >= flip_trial) eff_pol = -eff_pol;
+
+    float tr_ret = 0.0f;
+    bool fell = false;
+
+    for (uint step = 0; step < max_steps; ++step) {
+      float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+      if (noise > 0.0f) {
+        float u1, u2, u3, u4;
+        LT_NEXT_U(u1); LT_NEXT_U(u2); LT_NEXT_U(u3); LT_NEXT_U(u4);
+        n0 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+        n1 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+        LT_NEXT_U(u1); LT_NEXT_U(u2); LT_NEXT_U(u3); LT_NEXT_U(u4);
+        n2 = (u1 + u2 - 1.0f) * 1.73205f * noise;
+        n3 = (u3 + u4 - 1.0f) * 1.73205f * noise;
+      }
+
+      float inp[6] = {
+        x * 0.5f + n0,
+        x_dot * 0.5f + n1,
+        (theta + th_bias) * 4.0f + n2,
+        theta_dot * 0.5f + n3,
+        prev_act,
+        (step == 0u) ? prev_fail : 0.0f
+      };
+
+      for (uint j = 0; j < H; ++j) {
+        float acc = 0.0f;
+        for (uint i = 0; i < 6u; ++i) acc += inp[i] * W1[i * H + j];
+        h_act[j] = tanh(acc);
+      }
+
+      float o_act[3] = {0.0f, 0.0f, 0.0f};
+      for (uint k = 0; k < n_out; ++k) {
+        float acc = 0.0f;
+        for (uint j = 0; j < H; ++j) acc += h_act[j] * W2[j * n_out + k];
+        o_act[k] = tanh(acc);
+      }
+
+      float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+      float dir = cmd * eff_pol;
+      float force = ((dir > 0.0f) ? f_right : -f_left) + wind;
+
+      float costheta = cos(theta);
+      float sintheta = sin(theta);
+      float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+      float thetaacc = (gravity * sintheta - costheta * temp) /
+          (length * (4.0f / 3.0f - masspole * costheta * costheta / total_mass));
+      float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+
+      x += tau * x_dot;
+      x_dot += tau * xacc;
+      theta += tau * theta_dot;
+      theta_dot += tau * thetaacc;
+      prev_act = cmd;
+      tr_ret += 1.0f;
+
+      bool term = (fabs(x) > x_thresh || fabs(theta) > theta_thresh);
+
+      if (is_plastic != 0u) {
+        // Endogenous neuromodulator m_t (boosted by terminal failure pulse so failure drives rewiring!)
+        float m_t = o_act[2];
+        if (term) m_t = clamp(m_t + 1.5f * ((m_t >= 0.0f) ? 1.0f : -1.0f), -2.5f, 2.5f);
+        for (uint i = 0; i < 6u; ++i) {
+          float pre = inp[i];
+          for (uint j = 0; j < H; ++j) {
+            uint idx = i * H + j;
+            uint off = base + idx * 5u;
+            float post = h_act[j];
+            float dw = (params[off + 4u] * 0.15f) * m_t * (
+                params[off + 0u] * pre * post +
+                params[off + 1u] * pre +
+                params[off + 2u] * post +
+                params[off + 3u]);
+            W1[idx] = clamp(W1[idx] + dw, -w_clamp, w_clamp);
+          }
+        }
+        for (uint j = 0; j < H; ++j) {
+          float pre = h_act[j];
+          for (uint k = 0; k < 3u; ++k) {
+            uint idx = j * 3u + k;
+            uint off = base + (n_w1 + idx) * 5u;
+            float post = o_act[k];
+            float dw = (params[off + 4u] * 0.15f) * m_t * (
+                params[off + 0u] * pre * post +
+                params[off + 1u] * pre +
+                params[off + 2u] * post +
+                params[off + 3u]);
+            W2[idx] = clamp(W2[idx] + dw, -w_clamp, w_clamp);
+          }
+        }
+      }
+
+      if (term) {
+        fell = true;
+        break;
+      }
+    }
+
+    prev_fail = fell ? 1.0f : 0.0f;
+    total_ret += tr_ret;
+    if (flip_trial > 0u && tr >= flip_trial) {
+      post_ret += tr_ret;
+      post_trials += 1.0f;
+    } else if (flip_trial == 0u && tr >= K / 2u) {
+      // Late-lifetime adaptation score (second half of trials)
+      post_ret += tr_ret;
+      post_trials += 1.0f;
+    }
+  }
+  #undef LT_NEXT_U
+
+  lt_mean_ret[tid] = total_ret / float(K);
+  lt_post_ret[tid] = (post_trials > 0.0f) ? (post_ret / post_trials) : 0.0f;
+)";
+
+mx::fast::CustomKernelFunction& get_lifetime_cartpole_kernel() {
+  static auto kernel = mx::fast::metal_kernel(
+      "mane_lifetime_cartpole_ood",
+      {"params", "rng_key", "meta", "fmeta"},
+      {"lt_mean_ret", "lt_post_ret"},
+      kLifetimeCartPoleMetalSource);
+  return kernel;
+}
+
+std::pair<mx::array, mx::array> lifetime_cartpole_rollout_impl(
+    const mx::array& params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_lifetimes,
+    int num_trials,
+    int max_steps,
+    int flip_trial,
+    bool is_plastic,
+    float init_weight_scale,
+    float weight_clamp) {
+  if (hidden_dim < 1 || hidden_dim > 20) {
+    throw std::invalid_argument("lifetime_cartpole_rollout: hidden_dim must be in [1, 20]");
+  }
+  mx::array prm = mx::astype(params, mx::float32);
+  bool was_1d = (prm.ndim() == 1);
+  if (was_1d) prm = mx::expand_dims(prm, 0);
+  const int P = prm.shape(0);
+  const int D = prm.shape(1);
+  const int expected_D = is_plastic ? lifetime_hebbian_num_params(hidden_dim)
+                                    : lifetime_static_num_params(hidden_dim);
+  if (D != expected_D) {
+    throw std::invalid_argument(
+        "lifetime_cartpole_rollout: expected D=" + std::to_string(expected_D) +
+        ", got " + std::to_string(D));
+  }
+
+  mx::array key = mx::reshape(mx::astype(rng_key, mx::uint32), {2});
+  if (mx::default_device() == mx::Device::gpu) {
+    std::vector<int32_t> meta_v = {
+        P, num_lifetimes, num_trials, hidden_dim, max_steps, flip_trial,
+        D, is_plastic ? 1 : 0, ood.start_flipped ? 1 : 0, ood.random_polarity ? 1 : 0};
+    std::vector<float> fmeta_v = {
+        ood.gravity, ood.pole_length, ood.mass_pole, ood.force_left, ood.force_right,
+        ood.wind_force, ood.obs_noise_std, ood.obs_theta_bias, init_weight_scale, weight_clamp};
+    mx::array meta(meta_v.data(), {10}, mx::int32);
+    mx::array fmeta(fmeta_v.data(), {10}, mx::float32);
+    const int total_threads = P * num_lifetimes;
+    auto& kernel = get_lifetime_cartpole_kernel();
+    auto outs = kernel(
+        {prm, key, meta, fmeta},
+        {{total_threads}, {total_threads}},
+        {mx::float32, mx::float32},
+        {total_threads, 1, 1},
+        {std::min(256, total_threads), 1, 1},
+        {},
+        std::nullopt,
+        false,
+        {});
+    mx::array mr = mx::mean(mx::reshape(outs[0], {P, num_lifetimes}), 1);
+    mx::array mp = mx::mean(mx::reshape(outs[1], {P, num_lifetimes}), 1);
+    if (was_1d) return {mx::squeeze(mr, 0), mx::squeeze(mp, 0)};
+    return {mr, mp};
+  }
+
+  // Exact CPU fallback matching Metal kernel step-for-step
+  mx::eval(prm, key);
+  const float* pptr = prm.data<float>();
+  const uint32_t* kptr = key.data<uint32_t>();
+  std::vector<float> mean_rets(P, 0.0f), mean_posts(P, 0.0f);
+
+  const int H = hidden_dim;
+  const int n_w1 = 6 * H;
+  const int n_out = is_plastic ? 3 : 2;
+  const int n_w2 = H * n_out;
+  std::vector<float> W1(n_w1), W2(n_w2), h_act(H);
+  constexpr float masscart = 1.0f, tau = 0.02f;
+  constexpr float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f, x_thresh = 2.4f;
+  const float total_mass = ood.mass_pole + masscart;
+  const float polemass_length = ood.mass_pole * ood.pole_length;
+
+  for (int p = 0; p < P; ++p) {
+    const float* base = pptr + static_cast<size_t>(p) * D;
+    float sum_r = 0.0f, sum_post = 0.0f;
+    for (int l = 0; l < num_lifetimes; ++l) {
+      uint32_t s = kptr[0] ^ (kptr[1] * 2654435761u) ^ (static_cast<uint32_t>(l) * 2246822519u) ^
+                   (static_cast<uint32_t>(p) * 3266489917u) ^ 0x517cc1b7u;
+      if (is_plastic) {
+        for (int i = 0; i < n_w1; ++i) W1[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+        for (int i = 0; i < n_w2; ++i) W2[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+      } else {
+        for (int i = 0; i < n_w1; ++i) W1[i] = base[i];
+        for (int i = 0; i < n_w2; ++i) W2[i] = base[n_w1 + i];
+      }
+      float base_pol = ood.start_flipped ? -1.0f : 1.0f;
+      if (ood.random_polarity) base_pol = ((l & 1) == 0) ? 1.0f : -1.0f;
+
+      float lt_ret = 0.0f, lt_post = 0.0f, lt_post_n = 0.0f, prev_fail = 0.0f;
+      for (int tr = 0; tr < num_trials; ++tr) {
+        float x = (hebb_rand_u(s) - 0.5f) * 0.1f;
+        float x_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+        float theta = (hebb_rand_u(s) - 0.5f) * 0.1f;
+        float theta_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+        float prev_act = 0.0f;
+        float eff_pol = (flip_trial > 0 && tr >= flip_trial) ? -base_pol : base_pol;
+
+        float tr_ret = 0.0f;
+        bool fell = false;
+        for (int step = 0; step < max_steps; ++step) {
+          float n0 = 0.0f, n1 = 0.0f, n2 = 0.0f, n3 = 0.0f;
+          if (ood.obs_noise_std > 0.0f) {
+            float u1 = hebb_rand_u(s), u2 = hebb_rand_u(s), u3 = hebb_rand_u(s), u4 = hebb_rand_u(s);
+            n0 = (u1 + u2 - 1.0f) * 1.73205f * ood.obs_noise_std;
+            n1 = (u3 + u4 - 1.0f) * 1.73205f * ood.obs_noise_std;
+            u1 = hebb_rand_u(s); u2 = hebb_rand_u(s); u3 = hebb_rand_u(s); u4 = hebb_rand_u(s);
+            n2 = (u1 + u2 - 1.0f) * 1.73205f * ood.obs_noise_std;
+            n3 = (u3 + u4 - 1.0f) * 1.73205f * ood.obs_noise_std;
+          }
+          float inp[6] = {
+              x * 0.5f + n0, x_dot * 0.5f + n1, (theta + ood.obs_theta_bias) * 4.0f + n2,
+              theta_dot * 0.5f + n3, prev_act, (step == 0) ? prev_fail : 0.0f};
+          for (int j = 0; j < H; ++j) {
+            float acc = 0.0f;
+            for (int i = 0; i < 6; ++i) acc += inp[i] * W1[i * H + j];
+            h_act[j] = std::tanh(acc);
+          }
+          float o_act[3] = {0.0f, 0.0f, 0.0f};
+          for (int k = 0; k < n_out; ++k) {
+            float acc = 0.0f;
+            for (int j = 0; j < H; ++j) acc += h_act[j] * W2[j * n_out + k];
+            o_act[k] = std::tanh(acc);
+          }
+          float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+          float force = ((cmd * eff_pol > 0.0f) ? ood.force_right : -ood.force_left) + ood.wind_force;
+          float costheta = std::cos(theta), sintheta = std::sin(theta);
+          float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+          float thetaacc = (ood.gravity * sintheta - costheta * temp) /
+                           (ood.pole_length * (4.0f / 3.0f - ood.mass_pole * costheta * costheta / total_mass));
+          float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+          x += tau * x_dot; x_dot += tau * xacc;
+          theta += tau * theta_dot; theta_dot += tau * thetaacc;
+          prev_act = cmd;
+          tr_ret += 1.0f;
+          bool term = (std::fabs(x) > x_thresh || std::fabs(theta) > theta_thresh);
+
+          if (is_plastic) {
+            float m_t = o_act[2];
+            if (term) m_t = clampf(m_t + 1.5f * ((m_t >= 0.0f) ? 1.0f : -1.0f), -2.5f, 2.5f);
+            for (int i = 0; i < 6; ++i) {
+              for (int j = 0; j < H; ++j) {
+                int idx = i * H + j;
+                const float* c = base + idx * 5;
+                float dw = (c[4] * 0.15f) * m_t * (c[0] * inp[i] * h_act[j] + c[1] * inp[i] + c[2] * h_act[j] + c[3]);
+                W1[idx] = clampf(W1[idx] + dw, -weight_clamp, weight_clamp);
+              }
+            }
+            for (int j = 0; j < H; ++j) {
+              for (int k = 0; k < 3; ++k) {
+                int idx = j * 3 + k;
+                const float* c = base + (n_w1 + idx) * 5;
+                float dw = (c[4] * 0.15f) * m_t * (c[0] * h_act[j] * o_act[k] + c[1] * h_act[j] + c[2] * o_act[k] + c[3]);
+                W2[idx] = clampf(W2[idx] + dw, -weight_clamp, weight_clamp);
+              }
+            }
+          }
+          if (term) { fell = true; break; }
+        }
+        prev_fail = fell ? 1.0f : 0.0f;
+        lt_ret += tr_ret;
+        if ((flip_trial > 0 && tr >= flip_trial) || (flip_trial == 0 && tr >= num_trials / 2)) {
+          lt_post += tr_ret;
+          lt_post_n += 1.0f;
+        }
+      }
+      sum_r += lt_ret / static_cast<float>(num_trials);
+      sum_post += (lt_post_n > 0.0f) ? (lt_post / lt_post_n) : 0.0f;
+    }
+    mean_rets[p] = sum_r / static_cast<float>(num_lifetimes);
+    mean_posts[p] = sum_post / static_cast<float>(num_lifetimes);
+  }
+  mx::array mr(mean_rets.data(), {P}, mx::float32);
+  mx::array mp(mean_posts.data(), {P}, mx::float32);
+  if (was_1d) return {mx::squeeze(mr, 0), mx::squeeze(mp, 0)};
+  return {mr, mp};
+}
+
+LifetimeEpisodeTrace lifetime_cartpole_record_impl(
+    const mx::array& params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int num_trials,
+    int max_steps,
+    int flip_trial,
+    bool is_plastic,
+    float init_weight_scale,
+    float weight_clamp) {
+  mx::array prm = mx::reshape(mx::astype(params_1d, mx::float32), {-1});
+  mx::eval(prm);
+  const int expected_D = is_plastic ? lifetime_hebbian_num_params(hidden_dim)
+                                    : lifetime_static_num_params(hidden_dim);
+  if (prm.shape(0) != expected_D) {
+    throw std::invalid_argument("lifetime_cartpole_record: parameter dimension mismatch");
+  }
+  const float* base = prm.data<float>();
+  const int H = hidden_dim;
+  const int n_w1 = 6 * H;
+  const int n_out = is_plastic ? 3 : 2;
+  const int n_w2 = H * n_out;
+  std::vector<float> W1(n_w1), W2(n_w2), h_act(H);
+
+  uint32_t s = static_cast<uint32_t>(seed ^ 0x517cc1b727220a95ULL);
+  if (s == 0) s = 1;
+  if (is_plastic) {
+    for (int i = 0; i < n_w1; ++i) W1[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+    for (int i = 0; i < n_w2; ++i) W2[i] = (hebb_rand_u(s) * 2.0f - 1.0f) * init_weight_scale;
+  } else {
+    for (int i = 0; i < n_w1; ++i) W1[i] = base[i];
+    for (int i = 0; i < n_w2; ++i) W2[i] = base[n_w1 + i];
+  }
+  float base_pol = ood.start_flipped ? -1.0f : 1.0f;
+
+  std::vector<float> tr_rets(num_trials, 0.0f);
+  std::vector<float> states_buf, neuromod_buf, norms_buf, w1_end_buf;
+  std::vector<int32_t> tids_buf;
+  constexpr float masscart = 1.0f, tau = 0.02f;
+  constexpr float theta_thresh = 12.0f * 2.0f * 3.14159265359f / 360.0f, x_thresh = 2.4f;
+  const float total_mass = ood.mass_pole + masscart;
+  const float polemass_length = ood.mass_pole * ood.pole_length;
+  float prev_fail = 0.0f;
+  int total_steps = 0;
+
+  for (int tr = 0; tr < num_trials; ++tr) {
+    float x = (hebb_rand_u(s) - 0.5f) * 0.1f;
+    float x_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+    float theta = (hebb_rand_u(s) - 0.5f) * 0.1f;
+    float theta_dot = (hebb_rand_u(s) - 0.5f) * 0.1f;
+    float prev_act = 0.0f;
+    float eff_pol = (flip_trial > 0 && tr >= flip_trial) ? -base_pol : base_pol;
+
+    bool fell = false;
+    int t_steps = 0;
+    for (int step = 0; step < max_steps; ++step) {
+      states_buf.push_back(x); states_buf.push_back(x_dot);
+      states_buf.push_back(theta); states_buf.push_back(theta_dot);
+      tids_buf.push_back(tr);
+      float n1 = 0.0f, n2 = 0.0f;
+      for (float w : W1) n1 += w * w;
+      for (float w : W2) n2 += w * w;
+      norms_buf.push_back(std::sqrt(n1));
+      norms_buf.push_back(std::sqrt(n2));
+
+      float n0 = 0.0f, n1n = 0.0f, n2n = 0.0f, n3 = 0.0f;
+      if (ood.obs_noise_std > 0.0f) {
+        float u1 = hebb_rand_u(s), u2 = hebb_rand_u(s), u3 = hebb_rand_u(s), u4 = hebb_rand_u(s);
+        n0 = (u1 + u2 - 1.0f) * 1.73205f * ood.obs_noise_std;
+        n1n = (u3 + u4 - 1.0f) * 1.73205f * ood.obs_noise_std;
+        u1 = hebb_rand_u(s); u2 = hebb_rand_u(s); u3 = hebb_rand_u(s); u4 = hebb_rand_u(s);
+        n2n = (u1 + u2 - 1.0f) * 1.73205f * ood.obs_noise_std;
+        n3 = (u3 + u4 - 1.0f) * 1.73205f * ood.obs_noise_std;
+      }
+      float inp[6] = {
+          x * 0.5f + n0, x_dot * 0.5f + n1n, (theta + ood.obs_theta_bias) * 4.0f + n2n,
+          theta_dot * 0.5f + n3, prev_act, (step == 0) ? prev_fail : 0.0f};
+      for (int j = 0; j < H; ++j) {
+        float acc = 0.0f;
+        for (int i = 0; i < 6; ++i) acc += inp[i] * W1[i * H + j];
+        h_act[j] = std::tanh(acc);
+      }
+      float o_act[3] = {0.0f, 0.0f, 0.0f};
+      for (int k = 0; k < n_out; ++k) {
+        float acc = 0.0f;
+        for (int j = 0; j < H; ++j) acc += h_act[j] * W2[j * n_out + k];
+        o_act[k] = std::tanh(acc);
+      }
+      neuromod_buf.push_back(is_plastic ? o_act[2] : 0.0f);
+
+      float cmd = (o_act[1] > o_act[0]) ? 1.0f : -1.0f;
+      float force = ((cmd * eff_pol > 0.0f) ? ood.force_right : -ood.force_left) + ood.wind_force;
+      float costheta = std::cos(theta), sintheta = std::sin(theta);
+      float temp = (force + polemass_length * theta_dot * theta_dot * sintheta) / total_mass;
+      float thetaacc = (ood.gravity * sintheta - costheta * temp) /
+                       (ood.pole_length * (4.0f / 3.0f - ood.mass_pole * costheta * costheta / total_mass));
+      float xacc = temp - polemass_length * thetaacc * costheta / total_mass;
+      x += tau * x_dot; x_dot += tau * xacc;
+      theta += tau * theta_dot; theta_dot += tau * thetaacc;
+      prev_act = cmd;
+      ++t_steps;
+      ++total_steps;
+      bool term = (std::fabs(x) > x_thresh || std::fabs(theta) > theta_thresh);
+
+      if (is_plastic) {
+        float m_t = o_act[2];
+        if (term) m_t = clampf(m_t + 1.5f * ((m_t >= 0.0f) ? 1.0f : -1.0f), -2.5f, 2.5f);
+        for (int i = 0; i < 6; ++i) {
+          for (int j = 0; j < H; ++j) {
+            int idx = i * H + j;
+            const float* c = base + idx * 5;
+            float dw = (c[4] * 0.15f) * m_t * (c[0] * inp[i] * h_act[j] + c[1] * inp[i] + c[2] * h_act[j] + c[3]);
+            W1[idx] = clampf(W1[idx] + dw, -weight_clamp, weight_clamp);
+          }
+        }
+        for (int j = 0; j < H; ++j) {
+          for (int k = 0; k < 3; ++k) {
+            int idx = j * 3 + k;
+            const float* c = base + (n_w1 + idx) * 5;
+            float dw = (c[4] * 0.15f) * m_t * (c[0] * h_act[j] * o_act[k] + c[1] * h_act[j] + c[2] * o_act[k] + c[3]);
+            W2[idx] = clampf(W2[idx] + dw, -weight_clamp, weight_clamp);
+          }
+        }
+      }
+      if (term) { fell = true; break; }
+    }
+    tr_rets[tr] = static_cast<float>(t_steps);
+    prev_fail = fell ? 1.0f : 0.0f;
+    w1_end_buf.insert(w1_end_buf.end(), W1.begin(), W1.end());
+  }
+
+  return LifetimeEpisodeTrace{
+      mx::array(tr_rets.data(), {num_trials}, mx::float32),
+      mx::array(states_buf.data(), {total_steps, 4}, mx::float32),
+      mx::array(tids_buf.data(), {total_steps}, mx::int32),
+      mx::array(neuromod_buf.data(), {total_steps}, mx::float32),
+      mx::array(norms_buf.data(), {total_steps, 2}, mx::float32),
+      mx::array(w1_end_buf.data(), {num_trials, 6, H}, mx::float32),
+      total_steps,
+  };
+}
+
+} // namespace
+
+std::pair<mx::array, mx::array> lifetime_hebbian_cartpole_rollout(
+    const mx::array& hebb_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_lifetimes,
+    int num_trials,
+    int max_steps,
+    int flip_trial,
+    float init_weight_scale,
+    float weight_clamp) {
+  return lifetime_cartpole_rollout_impl(
+      hebb_params, hidden_dim, ood, rng_key, num_lifetimes, num_trials, max_steps, flip_trial,
+      true, init_weight_scale, weight_clamp);
+}
+
+std::pair<mx::array, mx::array> lifetime_static_cartpole_rollout(
+    const mx::array& static_params,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    const mx::array& rng_key,
+    int num_lifetimes,
+    int num_trials,
+    int max_steps,
+    int flip_trial) {
+  return lifetime_cartpole_rollout_impl(
+      static_params, hidden_dim, ood, rng_key, num_lifetimes, num_trials, max_steps, flip_trial,
+      false, 0.0f, 4.0f);
+}
+
+LifetimeEpisodeTrace lifetime_hebbian_cartpole_record(
+    const mx::array& hebb_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int num_trials,
+    int max_steps,
+    int flip_trial,
+    float init_weight_scale,
+    float weight_clamp) {
+  return lifetime_cartpole_record_impl(
+      hebb_params_1d, hidden_dim, ood, seed, num_trials, max_steps, flip_trial,
+      true, init_weight_scale, weight_clamp);
+}
+
+LifetimeEpisodeTrace lifetime_static_cartpole_record(
+    const mx::array& static_params_1d,
+    int hidden_dim,
+    const CartPoleOodConfig& ood,
+    uint64_t seed,
+    int num_trials,
+    int max_steps,
+    int flip_trial) {
+  return lifetime_cartpole_record_impl(
+      static_params_1d, hidden_dim, ood, seed, num_trials, max_steps, flip_trial,
+      false, 0.0f, 4.0f);
+}
+
 } // namespace mane

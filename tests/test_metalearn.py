@@ -136,3 +136,68 @@ def test_evolved_gradient_optimizer():
         rec = evo_opt.step(lambda: _SmallMLP(), X_tr, y_tr, X_va, y_va, inner_steps=18, seed=3)
     assert rec["best_val_loss"] < 0.45, f"Expected EvolvedOptimizer val_loss < 0.45, got {rec['best_val_loss']:.4f}"
     assert "Adam" in rec["best_desc"]
+
+
+def test_hebbian_and_static_ood_metal_cpu_parity():
+    H = 12
+    ood = F.CartPoleOodConfig()
+    ood.gravity = 16.5
+    ood.pole_length = 0.85
+    ood.force_right = 5.5
+    ood.wind_force = -2.5
+    ood.obs_noise_std = 0.12
+    ood.perturb_step = 30
+    ood.flip_step = 50
+
+    rk = mx.random.key(77)
+    hp = mx.random.normal((5, F.hebbian_mlp_num_params(4, H, 2)), key=mx.random.key(1)) * 0.3
+    sp = mx.random.normal((5, F.static_cartpole_mlp_num_params(H)), key=mx.random.key(2)) * 0.5
+
+    gh_r, gh_p = F.hebbian_cartpole_ood_rollout(hp, H, ood, rk, num_episodes=3, max_steps=120)
+    gs_r, gs_p = F.static_cartpole_ood_rollout(sp, H, ood, rk, num_episodes=3, max_steps=120)
+    mx.eval(gh_r, gh_p, gs_r, gs_p)
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        ch_r, ch_p = F.hebbian_cartpole_ood_rollout(hp, H, ood, rk, num_episodes=3, max_steps=120)
+        cs_r, cs_p = F.static_cartpole_ood_rollout(sp, H, ood, rk, num_episodes=3, max_steps=120)
+        mx.eval(ch_r, ch_p, cs_r, cs_p)
+    finally:
+        mx.set_default_device(prev)
+
+    np.testing.assert_allclose(np.asarray(gh_r), np.asarray(ch_r), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(gh_p), np.asarray(ch_p), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(gs_r), np.asarray(cs_r), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(gs_p), np.asarray(cs_p), atol=1e-4)
+
+    tr_s = F.static_cartpole_ood_record(sp[0], H, ood, seed=4, max_steps=120)
+    tr_h = F.hebbian_cartpole_ood_record(hp[0], H, ood, seed=4, max_steps=120)
+    assert tr_s.steps >= 1 and tr_h.steps >= 1
+    assert tr_s.states.shape == (tr_s.steps, 4)
+    assert tr_h.weight_norms.shape == (tr_h.steps, 2)
+
+    # Also verify Neuromodulated Lifetime Hebbian GPU == CPU parity!
+    lh_p = mx.random.normal((4, F.lifetime_hebbian_num_params(H)), key=mx.random.key(3)) * 0.3
+    ls_p = mx.random.normal((4, F.lifetime_static_num_params(H)), key=mx.random.key(4)) * 0.4
+    glh_r, glh_p = F.lifetime_hebbian_cartpole_rollout(lh_p, H, ood, rk, num_lifetimes=2, num_trials=4, max_steps=80, flip_trial=2)
+    gls_r, gls_p = F.lifetime_static_cartpole_rollout(ls_p, H, ood, rk, num_lifetimes=2, num_trials=4, max_steps=80, flip_trial=2)
+    mx.eval(glh_r, glh_p, gls_r, gls_p)
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        clh_r, clh_p = F.lifetime_hebbian_cartpole_rollout(lh_p, H, ood, rk, num_lifetimes=2, num_trials=4, max_steps=80, flip_trial=2)
+        cls_r, cls_p = F.lifetime_static_cartpole_rollout(ls_p, H, ood, rk, num_lifetimes=2, num_trials=4, max_steps=80, flip_trial=2)
+        mx.eval(clh_r, clh_p, cls_r, cls_p)
+    finally:
+        mx.set_default_device(prev)
+
+    np.testing.assert_allclose(np.asarray(glh_r), np.asarray(clh_r), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(glh_p), np.asarray(clh_p), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(gls_r), np.asarray(cls_r), atol=1e-4)
+    np.testing.assert_allclose(np.asarray(gls_p), np.asarray(cls_p), atol=1e-4)
+
+    lt_tr = F.lifetime_hebbian_cartpole_record(lh_p[0], H, ood, seed=5, num_trials=4, max_steps=80, flip_trial=2)
+    assert lt_tr.trial_returns.shape == (4,)
+    assert lt_tr.w1_trial_end.shape == (4, 6, H)

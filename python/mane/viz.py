@@ -4396,6 +4396,7 @@ def animate_poet_gym_showcase(
 
 
 from mane.metalearn_viz import (
+    animate_hebbian_ood_adaptation,
     animate_metalearn_hebbian_and_opt,
     animate_metalearn_loss_act_pbt,
 )
@@ -4422,6 +4423,7 @@ __all__ = [
     "animate_cppn_evolution",
     "animate_deep_neuroevolution",
     "animate_es_hyperneat_evolution",
+    "animate_hebbian_ood_adaptation",
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",
     "animate_map_elites_lineage",

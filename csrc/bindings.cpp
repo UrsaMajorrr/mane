@@ -2212,4 +2212,120 @@ NB_MODULE(_core, m) {
       nb::arg("flip_step") = 0,
       nb::arg("init_weight_scale") = 0.15f,
       nb::arg("weight_clamp") = 4.0f);
+
+  nb::class_<mane::CartPoleOodConfig>(m, "CartPoleOodConfig")
+      .def(nb::init<>())
+      .def_rw("gravity", &mane::CartPoleOodConfig::gravity)
+      .def_rw("pole_length", &mane::CartPoleOodConfig::pole_length)
+      .def_rw("mass_pole", &mane::CartPoleOodConfig::mass_pole)
+      .def_rw("force_left", &mane::CartPoleOodConfig::force_left)
+      .def_rw("force_right", &mane::CartPoleOodConfig::force_right)
+      .def_rw("wind_force", &mane::CartPoleOodConfig::wind_force)
+      .def_rw("obs_noise_std", &mane::CartPoleOodConfig::obs_noise_std)
+      .def_rw("obs_theta_bias", &mane::CartPoleOodConfig::obs_theta_bias)
+      .def_rw("perturb_step", &mane::CartPoleOodConfig::perturb_step)
+      .def_rw("flip_step", &mane::CartPoleOodConfig::flip_step)
+      .def_rw("start_flipped", &mane::CartPoleOodConfig::start_flipped)
+      .def_rw("random_polarity", &mane::CartPoleOodConfig::random_polarity);
+
+  m.def(
+      "hebbian_cartpole_ood_rollout",
+      &mane::hebbian_cartpole_ood_rollout,
+      nb::arg("hebb_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 500,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "hebbian_cartpole_ood_record",
+      &mane::hebbian_cartpole_ood_record,
+      nb::arg("hebb_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("seed") = 0,
+      nb::arg("max_steps") = 500,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "static_cartpole_mlp_num_params",
+      &mane::static_cartpole_mlp_num_params,
+      nb::arg("hidden_dim"));
+  m.def(
+      "static_cartpole_ood_rollout",
+      &mane::static_cartpole_ood_rollout,
+      nb::arg("static_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("rng_key"),
+      nb::arg("num_episodes") = 4,
+      nb::arg("max_steps") = 500);
+  m.def(
+      "static_cartpole_ood_record",
+      &mane::static_cartpole_ood_record,
+      nb::arg("static_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("seed") = 0,
+      nb::arg("max_steps") = 500);
+
+  nb::class_<mane::LifetimeEpisodeTrace>(m, "LifetimeEpisodeTrace")
+      .def_ro("trial_returns", &mane::LifetimeEpisodeTrace::trial_returns)
+      .def_ro("states", &mane::LifetimeEpisodeTrace::states)
+      .def_ro("trial_ids", &mane::LifetimeEpisodeTrace::trial_ids)
+      .def_ro("neuromod", &mane::LifetimeEpisodeTrace::neuromod)
+      .def_ro("weight_norms", &mane::LifetimeEpisodeTrace::weight_norms)
+      .def_ro("w1_trial_end", &mane::LifetimeEpisodeTrace::w1_trial_end)
+      .def_ro("total_steps", &mane::LifetimeEpisodeTrace::total_steps);
+
+  m.def("lifetime_hebbian_num_params", &mane::lifetime_hebbian_num_params, nb::arg("hidden_dim"));
+  m.def("lifetime_static_num_params", &mane::lifetime_static_num_params, nb::arg("hidden_dim"));
+  m.def(
+      "lifetime_hebbian_cartpole_rollout",
+      &mane::lifetime_hebbian_cartpole_rollout,
+      nb::arg("hebb_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("rng_key"),
+      nb::arg("num_lifetimes") = 4,
+      nb::arg("num_trials") = 6,
+      nb::arg("max_steps") = 400,
+      nb::arg("flip_trial") = 0,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "lifetime_static_cartpole_rollout",
+      &mane::lifetime_static_cartpole_rollout,
+      nb::arg("static_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("rng_key"),
+      nb::arg("num_lifetimes") = 4,
+      nb::arg("num_trials") = 6,
+      nb::arg("max_steps") = 400,
+      nb::arg("flip_trial") = 0);
+  m.def(
+      "lifetime_hebbian_cartpole_record",
+      &mane::lifetime_hebbian_cartpole_record,
+      nb::arg("hebb_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("seed") = 0,
+      nb::arg("num_trials") = 6,
+      nb::arg("max_steps") = 400,
+      nb::arg("flip_trial") = 0,
+      nb::arg("init_weight_scale") = 0.15f,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "lifetime_static_cartpole_record",
+      &mane::lifetime_static_cartpole_record,
+      nb::arg("static_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("ood"),
+      nb::arg("seed") = 0,
+      nb::arg("num_trials") = 6,
+      nb::arg("max_steps") = 400,
+      nb::arg("flip_trial") = 0);
 }
