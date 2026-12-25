@@ -665,7 +665,193 @@ def animate_hebbian_ood_adaptation(
     return out_path
 
 
+def animate_es_maml_showcase(
+    nav_snapshots: Sequence[dict[str, Any]],
+    test_goals: np.ndarray,
+    sine_snapshots: Sequence[dict[str, Any]],
+    sine_x_grid: np.ndarray,
+    sine_y_true: np.ndarray,
+    sine_x_sup: np.ndarray,
+    sine_y_sup: np.ndarray,
+    adapt_steps_x: Sequence[int],
+    adapt_curves_nav: dict[str, Sequence[float]],
+    output_path: str | Path,
+    *,
+    fps: int = 3,
+    hold_end: int = 10,
+) -> Path:
+    """Render 4-panel ES-MAML Showcase (Song et al., 2020 ICLR):
+    1. Fused Metal GPU 2D Goal Navigation (Pre- vs 1-Step Zero-Order ES Adaptation)
+    2. Few-Shot Sine-Wave Meta-Regression (ES-MAML vs Pretrained Baseline)
+    3. Meta-Learning Adaptation Gap (Pre- vs Post-Adaptation Curves)
+    4. Adaptation Speed on Held-Out OOD Goals (0, 1, 2, 3, 5 Inner Steps)
+    """
+    plt, animation, _ = _require_mpl()
+    import matplotlib.gridspec as gridspec
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    n_frames = max(len(nav_snapshots), len(sine_snapshots))
+    frame_ids = list(range(n_frames)) + [n_frames - 1] * hold_end
+
+    fig = plt.figure(figsize=(14.8, 8.5), facecolor=_BG)
+    gs = gridspec.GridSpec(2, 2, wspace=0.20, hspace=0.31, left=0.06, right=0.96, top=0.87, bottom=0.08)
+    ax_nav = fig.add_subplot(gs[0, 0])
+    ax_sin = fig.add_subplot(gs[0, 1])
+    ax_gap = fig.add_subplot(gs[1, 0])
+    ax_spd = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE ES-MAML (Song et al., 2020 ICLR) — Simple Hessian-Free Meta-Learning on Metal GPU",
+        color=_FG,
+        fontsize=12.8,
+        fontweight="bold",
+        y=0.965,
+    )
+    sub = fig.text(0.5, 0.922, "", ha="center", va="center", color=_MUTED, fontsize=9.1)
+
+    goal_colors = [_CYAN, _EMERALD, _GOLD, _VIOLET, _CORAL, "#60a5fa", "#f472b6", "#a3e635"]
+
+    def _draw(fi: int):
+        ni = min(fi, len(nav_snapshots) - 1)
+        si = min(fi, len(sine_snapshots) - 1)
+        ns = nav_snapshots[ni]
+        ss = sine_snapshots[si]
+
+        sub.set_text(
+            f"2D Meta-RL Gen {ns['gen']:3d}: Pre={ns['pre_ret']:.2f} → 1-Step Post={ns['post_ret']:.2f}   •   "
+            f"Few-Shot Sine Gen {ss['gen']:3d}: Pre MSE={ss['pre_mse']:.3f} → 5-Step Post MSE={ss['post_mse']:.3f} "
+            f"(Pretrained Baseline={ss['base_mse']:.3f}, α={ss['inner_lr']:.3f})"
+        )
+
+        # Panel 1: 2D Goal Navigation (Pre-Adaptation vs 1-Step Zero-Order ES Adaptation)
+        ax_nav.clear()
+        ax_nav.set_facecolor(_PANEL)
+        ax_nav.add_patch(plt.Circle((0.0, 0.0), 1.0, fill=False, edgecolor="#334155", lw=1.0, ls=":"))
+        ax_nav.scatter([0.0], [0.0], s=55, color=_FG, marker="s", zorder=6, label="Start (0, 0)")
+
+        for gi in range(len(test_goals)):
+            col = goal_colors[gi % len(goal_colors)]
+            gx, gy = test_goals[gi]
+            pre_tr = np.asarray(ns["pre_trajs"][gi], dtype=np.float32)
+            post_tr = np.asarray(ns["post_trajs"][gi], dtype=np.float32)
+            ax_nav.scatter([gx], [gy], s=95, marker="*", color=col, edgecolors=_BG, lw=0.6, zorder=7)
+            if gi == 0:
+                ax_nav.plot(pre_tr[:, 0], pre_tr[:, 1], color="#64748b", lw=1.3, ls="--", alpha=0.65, label="Pre-Adapt (0 steps)")
+                ax_nav.plot(post_tr[:, 0], post_tr[:, 1], color=col, lw=2.3, alpha=0.95, label="Post-Adapt (1 ES step!)")
+            else:
+                ax_nav.plot(pre_tr[:, 0], pre_tr[:, 1], color="#64748b", lw=1.0, ls="--", alpha=0.45)
+                ax_nav.plot(post_tr[:, 0], post_tr[:, 1], color=col, lw=2.3, alpha=0.95)
+            ax_nav.scatter([post_tr[-1, 0]], [post_tr[-1, 1]], s=28, color=col, edgecolors=_BG, lw=0.5, zorder=6)
+
+        ax_nav.set_xlim(-1.45, 1.45)
+        ax_nav.set_ylim(-1.45, 1.45)
+        ax_nav.set_aspect("equal")
+        ax_nav.set_xticks([])
+        ax_nav.set_yticks([])
+        ax_nav.legend(loc="lower right", fontsize=7.4, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_nav.set_title(
+            f"Zero-Order ES-MAML 2D Navigation (Gen {ns['gen']} | 1-Step Return {ns['post_ret']:.2f})",
+            color=_EMERALD,
+            fontsize=9.4,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_nav.spines.values():
+            sp.set_color(_EMERALD)
+            sp.set_linewidth(1.3)
+
+        # Panel 2: Few-Shot Sine-Wave Meta-Regression (10 Support Points)
+        ax_sin.clear()
+        ax_sin.set_facecolor(_PANEL)
+        ax_sin.plot(sine_x_grid, sine_y_true, color=_FG, lw=2.0, alpha=0.88, label="Unseen Target Sine")
+        ax_sin.plot(sine_x_grid, ss["y_pre"], color="#64748b", lw=1.5, ls=":", label=f"ES-MAML 0-Step ({ss['pre_mse']:.2f})")
+        ax_sin.plot(sine_x_grid, ss["y_base"], color=_CORAL, lw=1.7, ls="--", label=f"Pretrained 5-Step ({ss['base_mse']:.2f})")
+        ax_sin.plot(sine_x_grid, ss["y_step1"], color=_GOLD, lw=1.8, alpha=0.9, label="ES-MAML 1-Step")
+        ax_sin.plot(sine_x_grid, ss["y_step5"], color=_CYAN, lw=2.4, label=f"ES-MAML 5-Step ({ss['post_mse']:.3f})")
+        ax_sin.scatter(sine_x_sup, sine_y_sup, s=46, color=_GOLD, edgecolors=_BG, lw=0.8, zorder=7, label="10 Support Pts")
+        ax_sin.set_xlim(float(sine_x_grid.min()), float(sine_x_grid.max()))
+        ax_sin.set_ylim(-5.2, 5.2)
+        ax_sin.set_xlabel("Input x", color=_MUTED, fontsize=8.2)
+        ax_sin.set_ylabel("Output y", color=_MUTED, fontsize=8.2)
+        ax_sin.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_sin.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_sin.legend(loc="upper right", fontsize=7.0, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG, ncol=2)
+        ax_sin.set_title(
+            f"Hybrid ES-MAML Few-Shot Sine Regression (Gen {ss['gen']} | Learned α={ss['inner_lr']:.3f})",
+            color=_CYAN,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_sin.spines.values():
+            sp.set_color(_CYAN)
+            sp.set_linewidth(1.3)
+
+        # Panel 3: Meta-Learning Adaptation Gap (Pre vs Post Return on 2D Navigation)
+        ax_gap.clear()
+        ax_gap.set_facecolor(_PANEL)
+        gens = [s["gen"] for s in nav_snapshots[: ni + 1]]
+        pre_c = [s["pre_ret"] for s in nav_snapshots[: ni + 1]]
+        post_c = [s["post_ret"] for s in nav_snapshots[: ni + 1]]
+        ax_gap.plot(gens, pre_c, color="#94a3b8", lw=1.9, ls="--", label=f"Pre-Adapt θ₀ ({pre_c[-1]:.2f})")
+        ax_gap.plot(gens, post_c, color=_EMERALD, lw=2.5, label=f"Post-Adapt θ'₁ ({post_c[-1]:.2f})")
+        ax_gap.fill_between(gens, pre_c, post_c, color=_EMERALD, alpha=0.14, label="Adaptation Gain")
+        ax_gap.set_xlim(0, max(5, nav_snapshots[-1]["gen"] + 2))
+        ax_gap.set_ylim(min(-1.3, min(pre_c) - 0.1), 0.0)
+        ax_gap.set_xlabel("Outer ES-MAML Meta-Generation (Metal GPU)", color=_MUTED, fontsize=8.2)
+        ax_gap.set_ylabel("Mean Navigation Return (-Dist, ↑)", color=_MUTED, fontsize=8.2)
+        ax_gap.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_gap.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_gap.legend(loc="lower right", fontsize=7.5, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_gap.set_title(
+            "Hessian-Free Outer ES Meta-Training Curve (Widening Adaptation Gap)",
+            color=_VIOLET,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_gap.spines.values():
+            sp.set_color(_VIOLET)
+            sp.set_linewidth(1.2)
+
+        # Panel 4: Held-Out OOD Goal Adaptation Speed (0..5 Inner ES Steps)
+        ax_spd.clear()
+        ax_spd.set_facecolor(_PANEL)
+        styles = {
+            "ES-MAML (Meta-Init)": (_EMERALD, "-", "^", 2.5),
+            "Pretrained Multi-Task ES": (_GOLD, "--", "s", 2.0),
+            "Random Init (Scratch)": (_CORAL, ":", "o", 1.9),
+        }
+        for name, vals in adapt_curves_nav.items():
+            col, ls, mk, lw = styles.get(name, (_CYAN, "-", "o", 2.0))
+            ax_spd.plot(adapt_steps_x, vals, color=col, ls=ls, marker=mk, ms=5.5, lw=lw, label=f"{name} ({vals[-1]:.2f})")
+        ax_spd.set_xticks(list(adapt_steps_x))
+        ax_spd.set_xlabel("Inner Zero-Order ES Adaptation Steps (K)", color=_MUTED, fontsize=8.2)
+        ax_spd.set_ylabel("Mean Return on Unseen OOD Outer-Ring Goals (↑)", color=_MUTED, fontsize=8.2)
+        ax_spd.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_spd.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_spd.legend(loc="lower right", fontsize=7.5, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_spd.set_title(
+            "Zero-Shot & Few-Shot OOD Adaptation Speed (Outer Ring r = 1.45)",
+            color=_GOLD,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_spd.spines.values():
+            sp.set_color(_GOLD)
+            sp.set_linewidth(1.2)
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, interval=1000 // fps)
+    anim.save(str(out_path), writer="pillow", fps=fps, dpi=110)
+    plt.close(fig)
+    return out_path
+
+
 __all__ = [
+    "animate_es_maml_showcase",
     "animate_hebbian_ood_adaptation",
     "animate_metalearn_hebbian_and_opt",
     "animate_metalearn_loss_act_pbt",

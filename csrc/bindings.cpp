@@ -23,6 +23,7 @@
 #include "mane/poet.hpp"
 #include "mane/enas.hpp"
 #include "mane/metalearn.hpp"
+#include "mane/es_maml.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -2328,4 +2329,56 @@ NB_MODULE(_core, m) {
       nb::arg("num_trials") = 6,
       nb::arg("max_steps") = 400,
       nb::arg("flip_trial") = 0);
+
+  // --------------------------------------------------------------------------
+  // ES-MAML (Song et al., 2020 ICLR): Hessian-Free Zero-Order Meta-Learning
+  // --------------------------------------------------------------------------
+  nb::class_<mane::EsMamlNavTrace>(m, "EsMamlNavTrace")
+      .def_ro("pre_traj", &mane::EsMamlNavTrace::pre_traj)
+      .def_ro("post_traj", &mane::EsMamlNavTrace::post_traj)
+      .def_ro("adapted_params", &mane::EsMamlNavTrace::adapted_params)
+      .def_ro("step_returns", &mane::EsMamlNavTrace::step_returns)
+      .def_ro("pre_return", &mane::EsMamlNavTrace::pre_return)
+      .def_ro("post_return", &mane::EsMamlNavTrace::post_return);
+
+  m.def("es_maml_nav_num_params", &mane::es_maml_nav_num_params, nb::arg("hidden_dim"));
+  m.def(
+      "es_maml_nav_eval",
+      &mane::es_maml_nav_eval,
+      nb::arg("meta_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("goals"),
+      nb::arg("rng_key"),
+      nb::arg("inner_steps") = 1,
+      nb::arg("inner_pop") = 16,
+      nb::arg("inner_sigma") = 0.25f,
+      nb::arg("inner_lr") = 0.35f,
+      nb::arg("horizon") = 30,
+      nb::arg("hill_climb") = false);
+  m.def(
+      "es_maml_nav_adapt_and_record",
+      &mane::es_maml_nav_adapt_and_record,
+      nb::arg("meta_params_1d"),
+      nb::arg("hidden_dim"),
+      nb::arg("goal_x"),
+      nb::arg("goal_y"),
+      nb::arg("seed") = 0,
+      nb::arg("inner_steps") = 1,
+      nb::arg("inner_pop") = 24,
+      nb::arg("inner_sigma") = 0.25f,
+      nb::arg("inner_lr") = 0.35f,
+      nb::arg("horizon") = 30,
+      nb::arg("hill_climb") = false);
+  m.def(
+      "es_maml_cartpole_eval",
+      &mane::es_maml_cartpole_eval,
+      nb::arg("meta_params"),
+      nb::arg("hidden_dim"),
+      nb::arg("tasks"),
+      nb::arg("rng_key"),
+      nb::arg("inner_steps") = 1,
+      nb::arg("inner_pop") = 16,
+      nb::arg("inner_sigma") = 0.25f,
+      nb::arg("inner_lr") = 0.30f,
+      nb::arg("max_steps") = 250);
 }

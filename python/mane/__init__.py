@@ -19,6 +19,7 @@ from mane.enas import (
     SoftOrderMLXModel,
 )
 from mane.es_hyperneat import ESHyperNEAT
+from mane.es_maml import ESMAML, ESMAMLCartPole, ESMAMLNav
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.interactive3d import InteractiveCPPN3D
@@ -69,6 +70,9 @@ __all__ = [
     "DPPN",
     "EnhancedPOET",
     "ESHyperNEAT",
+    "ESMAML",
+    "ESMAMLCartPole",
+    "ESMAMLNav",
     "EvolvedOptimizer",
     "EvolvedRecurrentCell",
     "EvolvedSequenceModel",
