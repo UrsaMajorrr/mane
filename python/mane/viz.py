@@ -4396,7 +4396,9 @@ def animate_poet_gym_showcase(
 
 
 from mane.metalearn_viz import (
+    animate_adaptive_es_hyperneat,
     animate_es_maml_showcase,
+    animate_evolved_ntm,
     animate_hebbian_ood_adaptation,
     animate_metalearn_hebbian_and_opt,
     animate_metalearn_loss_act_pbt,
@@ -4417,6 +4419,7 @@ __all__ = [
     "OptimizationHistory2D",
     "animate_2d_comparison",
     "animate_2d_landscape",
+    "animate_adaptive_es_hyperneat",
     "animate_amoebanet_and_multiobjective_nas",
     "animate_backprop_neat_and_rnn",
     "animate_cartpole_evolution",
@@ -4425,6 +4428,7 @@ __all__ = [
     "animate_deep_neuroevolution",
     "animate_es_hyperneat_evolution",
     "animate_es_maml_showcase",
+    "animate_evolved_ntm",
     "animate_hebbian_ood_adaptation",
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",

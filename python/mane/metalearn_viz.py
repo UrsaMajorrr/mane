@@ -850,8 +850,409 @@ def animate_es_maml_showcase(
     return out_path
 
 
+def animate_adaptive_es_hyperneat(
+    sub: Any,
+    trace_left: Any,
+    trace_right: Any,
+    adaptive_history: Sequence[dict[str, float]],
+    static_history: Sequence[dict[str, float]],
+    switch_trial: int,
+    output_path: str | Path,
+    *,
+    fps: int = 2,
+    hold_end: int = 8,
+) -> Path:
+    """Render 4-panel Adaptive ES-HyperNEAT (Risi & Stanley 2012) Showcase on Dynamic T-Maze."""
+    plt, animation, patches = _require_mpl()
+    import matplotlib.gridspec as gridspec
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    choices = np.asarray(trace_left.trial_choices, dtype=np.int32)
+    highs = np.asarray(trace_left.trial_high_arm, dtype=np.int32)
+    rewards = np.asarray(trace_left.trial_rewards, dtype=np.float32)
+    w_hist = np.asarray(trace_left.trial_weights, dtype=np.float32)  # (K+1, E)
+    K = len(choices)
+    frame_ids = list(range(K)) + [K - 1] * hold_end
+
+    coords = list(sub.node_coords)
+    ntypes = list(sub.node_types)
+    is_mod = list(sub.node_is_mod)
+    edges = list(sub.edges)
+
+    fig = plt.figure(figsize=(14.8, 8.5), facecolor=_BG)
+    gs = gridspec.GridSpec(2, 2, wspace=0.20, hspace=0.31, left=0.06, right=0.96, top=0.87, bottom=0.08)
+    ax_maze = fig.add_subplot(gs[0, 0])
+    ax_sub = fig.add_subplot(gs[0, 1])
+    ax_evo = fig.add_subplot(gs[1, 0])
+    ax_w = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE Adaptive ES-HyperNEAT (Risi & Stanley, 2012) — Unified CPPN Geometry + Neuromodulated Plasticity",
+        color=_FG,
+        fontsize=12.5,
+        fontweight="bold",
+        y=0.965,
+    )
+    sub_txt = fig.text(0.5, 0.922, "", ha="center", va="center", color=_MUTED, fontsize=9.1)
+
+    def _draw(tr: int):
+        ch = int(choices[tr])
+        hi = int(highs[tr])
+        hit = ch == hi
+        switched = tr >= switch_trial
+
+        sub_txt.set_text(
+            f"Dynamic Reward-Switching T-Maze  •  Trial {tr+1}/{K} "
+            f"({'⚡ REWARD SWITCHED TO RIGHT!' if switched else 'HIGH REWARD ON LEFT'})  •  "
+            f"Agent Chose {'RIGHT' if ch > 0 else 'LEFT'} → {'HIGH (+1.0) ✓' if hit else 'LOW (+0.2) ✗'}   •   "
+            f"Substrate: {sub.num_hidden} Hidden ({sum(is_mod)} Modulatory), {len(edges)} Plastic Synapses"
+        )
+
+        # Panel 1: Dynamic T-Maze schematic + agent path
+        ax_maze.clear()
+        ax_maze.set_facecolor(_PANEL)
+        # Draw T-Maze corridors
+        ax_maze.add_patch(patches.Rectangle((-0.25, -1.0), 0.50, 1.55, facecolor="#1e293b", edgecolor="#475569", lw=1.4))
+        ax_maze.add_patch(patches.Rectangle((-1.25, 0.45), 2.50, 0.50, facecolor="#1e293b", edgecolor="#475569", lw=1.4))
+        # Reward beacons on Left (-1.05, 0.70) and Right (+1.05, 0.70)
+        for arm_x, arm_s in [(-1.05, -1), (1.05, 1)]:
+            is_hi = arm_s == hi
+            col = _GOLD if is_hi else "#64748b"
+            sz = 230 if is_hi else 95
+            ax_maze.scatter([arm_x], [0.70], s=sz, marker="*" if is_hi else "o", color=col, edgecolors=_BG, lw=0.8, zorder=5)
+            ax_maze.text(
+                arm_x,
+                1.08,
+                "HIGH (+1.0)" if is_hi else "LOW (+0.2)",
+                ha="center",
+                color=col,
+                fontsize=8.2,
+                fontweight="bold",
+            )
+        # Agent path for current trial
+        px = [0.0, 0.0, 0.0, 0.92 * ch]
+        py = [-0.85, -0.15, 0.70, 0.70]
+        pcol = _EMERALD if hit else _CORAL
+        ax_maze.plot(px, py, color=pcol, lw=3.6, solid_capstyle="round", zorder=6)
+        ax_maze.scatter([0.0], [-0.85], s=60, color=_CYAN, marker="s", zorder=7)
+        ax_maze.scatter([0.92 * ch], [0.70], s=110, color=pcol, edgecolors=_FG, lw=1.2, zorder=8)
+        ax_maze.text(0.0, -1.18, f"Trial {tr+1}: {'SWITCHED!' if switched else 'Phase 1'} | Reward = {rewards[tr]:.1f}", ha="center", color=pcol, fontsize=8.6, fontweight="bold")
+        ax_maze.set_xlim(-1.55, 1.55)
+        ax_maze.set_ylim(-1.35, 1.32)
+        ax_maze.set_xticks([])
+        ax_maze.set_yticks([])
+        ax_maze.set_title(
+            f"Dynamic T-Maze Navigation (Trial {tr+1}/{K} | Switch @ Trial {switch_trial+1})",
+            color=_GOLD if switched else _CYAN,
+            fontsize=9.4,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_maze.spines.values():
+            sp.set_color(_GOLD if switched else _CYAN)
+            sp.set_linewidth(1.4 if switched else 1.2)
+
+        # Panel 2: CPPN-Discovered Adaptive Substrate Geometry + Live Plastic Weights
+        ax_sub.clear()
+        ax_sub.set_facecolor(_PANEL)
+        # Draw quadtree cells faintly in background
+        for qr in list(sub.quad_rects)[:160]:
+            ax_sub.add_patch(
+                patches.Rectangle(
+                    (qr.cx - qr.half_width, qr.cy - qr.half_width),
+                    2 * qr.half_width,
+                    2 * qr.half_width,
+                    fill=False,
+                    edgecolor="#1e293b",
+                    lw=0.6,
+                    zorder=1,
+                )
+            )
+        w_cur = w_hist[tr + 1] if len(edges) > 0 else np.zeros((1,), dtype=np.float32)
+        w_init = w_hist[0] if len(edges) > 0 else np.zeros((1,), dtype=np.float32)
+        for ei, ed in enumerate(edges):
+            x0, y0 = coords[ed.src]
+            x1, y1 = coords[ed.dst]
+            wv = float(w_cur[ei])
+            if abs(wv) < 0.05:
+                continue
+            col = _EMERALD if wv >= 0 else _CORAL
+            lw = min(3.0, 0.4 + 0.55 * abs(wv))
+            alpha = min(0.85, 0.20 + 0.18 * abs(wv))
+            ax_sub.plot([x0, x1], [y0, y1], color=col, lw=lw, alpha=alpha, zorder=2)
+
+        for ni, (x, y) in enumerate(coords):
+            nt = ntypes[ni]
+            if nt == 0:
+                fc, ec, sz = "#1e3a5f", _CYAN, 75
+            elif nt == 2:
+                fc, ec, sz = "#14532d", _EMERALD, 85
+            elif is_mod[ni]:
+                fc, ec, sz = "#78350f", _GOLD, 95  # Modulatory neuron!
+            else:
+                fc, ec, sz = "#312e81", _VIOLET, 55
+            ax_sub.scatter([x], [y], s=sz, color=fc, edgecolors=ec, linewidths=1.5, zorder=5)
+
+        drift = float(np.linalg.norm(w_cur - w_init))
+        ax_sub.scatter([], [], s=65, color="#78350f", edgecolors=_GOLD, lw=1.4, label=f"Modulatory ({sum(is_mod)})")
+        ax_sub.scatter([], [], s=55, color="#312e81", edgecolors=_VIOLET, lw=1.4, label=f"Standard Hidden ({sub.num_hidden - sum(is_mod)})")
+        ax_sub.set_xlim(-1.18, 1.18)
+        ax_sub.set_ylim(-1.18, 1.18)
+        ax_sub.set_xticks([])
+        ax_sub.set_yticks([])
+        ax_sub.legend(loc="lower right", fontsize=7.2, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_sub.set_title(
+            f"ES-HyperNEAT Substrate + Live Plastic Weights (||ΔW||={drift:.2f})",
+            color=_VIOLET,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_sub.spines.values():
+            sp.set_color(_VIOLET)
+            sp.set_linewidth(1.2)
+
+        # Panel 3: Evolution Curve — Adaptive ES-HyperNEAT vs Static ES-HyperNEAT
+        ax_evo.clear()
+        ax_evo.set_facecolor(_PANEL)
+        ag = [h["generation"] for h in adaptive_history]
+        af = [h["best_fitness"] for h in adaptive_history]
+        sg = [h["generation"] for h in static_history]
+        sf = [h["best_fitness"] for h in static_history]
+        ax_evo.plot(ag, af, color=_EMERALD, lw=2.4, label=f"Adaptive ES-HyperNEAT ({af[-1]:.2f})")
+        ax_evo.plot(sg, sf, color=_CORAL, lw=2.0, ls="--", label=f"Static ES-HyperNEAT ({sf[-1]:.2f})")
+        ax_evo.set_xlabel("CPPN-NEAT Generation (Fused Metal GPU T-Maze)", color=_MUTED, fontsize=8.2)
+        ax_evo.set_ylabel("Lifetime Switching Fitness (↑)", color=_MUTED, fontsize=8.2)
+        ax_evo.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_evo.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_evo.legend(loc="lower right", fontsize=7.6, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_evo.set_title(
+            "Adaptive Plasticity vs. Static ES-HyperNEAT on Dynamic T-Maze",
+            color=_EMERALD,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_evo.spines.values():
+            sp.set_color(_EMERALD)
+            sp.set_linewidth(1.2)
+
+        # Panel 4: Trial-by-Trial Reward & Live Synaptic Rewiring Across Trials 1..K
+        ax_w.clear()
+        ax_w.set_facecolor(_PANEL)
+        tr_xs = np.arange(1, K + 1)
+        r_left = np.asarray(trace_left.trial_rewards, dtype=np.float32)
+        r_right = np.asarray(trace_right.trial_rewards, dtype=np.float32)
+        ax_w.plot(tr_xs[: tr + 1], r_left[: tr + 1], color=_CYAN, lw=2.3, marker="o", ms=5.5, label="Lifetime A (Left→Right)")
+        ax_w.plot(tr_xs[: tr + 1], r_right[: tr + 1], color=_GOLD, lw=2.3, marker="^", ms=5.5, ls="--", label="Lifetime B (Right→Left)")
+        ax_w.axvline(switch_trial + 0.5, color=_CORAL, lw=1.7, ls=":", label=f"Arm Switch @ T{switch_trial+1}")
+        ax_w.set_xlim(0.7, K + 0.3)
+        ax_w.set_ylim(0.05, 1.18)
+        ax_w.set_xticks(tr_xs)
+        ax_w.set_xticklabels([f"T{k}" for k in tr_xs], color=_FG, fontsize=8.1, fontweight="bold")
+        ax_w.set_xlabel("Consecutive T-Maze Deployment (Weights Persist)", color=_MUTED, fontsize=8.2)
+        ax_w.set_ylabel("Collected Reward (+1.0 High / +0.2 Low)", color=_MUTED, fontsize=8.2)
+        ax_w.grid(True, color=_GRID, alpha=0.65, lw=0.7)
+        ax_w.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_w.legend(loc="lower left", fontsize=7.4, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_w.set_title(
+            "Symmetric Online Adaptation in BOTH Left→Right & Right→Left Lifetimes",
+            color=_GOLD,
+            fontsize=9.2,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_w.spines.values():
+            sp.set_color(_GOLD)
+            sp.set_linewidth(1.2)
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, interval=1000 // fps)
+    anim.save(str(out_path), writer="pillow", fps=fps, dpi=110)
+    plt.close(fig)
+    return out_path
+
+
+def animate_evolved_ntm(
+    ntm_inputs: np.ndarray,
+    ntm_targets: np.ndarray,
+    ntm_outputs: np.ndarray,
+    read_weights: np.ndarray,
+    write_weights: np.ndarray,
+    memory_hist: np.ndarray,
+    seq_len: int,
+    evo_history: Sequence[dict[str, float]],
+    ood_lengths: Sequence[int],
+    ood_ntm_acc: Sequence[float],
+    ood_rnn_acc: Sequence[float],
+    output_path: str | Path,
+    *,
+    fps: int = 4,
+    hold_end: int = 10,
+) -> Path:
+    """Render 4-panel Neural Turing Machine Showcase (Graves et al. 2014 / Greve et al. 2016)."""
+    plt, animation, _ = _require_mpl()
+    import matplotlib.gridspec as gridspec
+
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    T = len(ntm_outputs)
+    frame_ids = list(range(T)) + [T - 1] * hold_end
+
+    fig = plt.figure(figsize=(14.8, 8.5), facecolor=_BG)
+    gs = gridspec.GridSpec(2, 2, wspace=0.21, hspace=0.32, left=0.06, right=0.96, top=0.87, bottom=0.08)
+    ax_seq = fig.add_subplot(gs[0, 0])
+    ax_mem = fig.add_subplot(gs[0, 1])
+    ax_att = fig.add_subplot(gs[1, 0])
+    ax_ood = fig.add_subplot(gs[1, 1])
+
+    fig.suptitle(
+        "MANE Neural Turing Machine (Graves et al. 2014 / Greve et al. 2016) — External Memory Tape & OOD Copy",
+        color=_FG,
+        fontsize=12.4,
+        fontweight="bold",
+        y=0.965,
+    )
+    sub = fig.text(0.5, 0.922, "", ha="center", va="center", color=_MUTED, fontsize=9.1)
+
+    recall_start = seq_len + 1
+
+    def _draw(step_t: int):
+        phase = "WRITE TO TAPE" if step_t < seq_len else ("RECALL CUE" if step_t == seq_len else "READ & RECALL")
+        pred_bits = (ntm_outputs[recall_start:] > 0.5).astype(np.float32)
+        tgt_bits = ntm_targets[recall_start:]
+        final_acc = float(np.mean(pred_bits == tgt_bits)) * 100.0
+        sub.set_text(
+            f"OOD Copy Task (L={seq_len}, trained on L≤5)  •  Timestep t={step_t+1:2d}/{T} [{phase}]  •  "
+            f"OOD Recall Bit Accuracy = {final_acc:.1f}%  •  External Tape M ({memory_hist.shape[1]}×{memory_hist.shape[2]})"
+        )
+
+        # Panel 1: Target Sequence vs Live NTM Recalled Output (stacked binary strips)
+        ax_seq.clear()
+        ax_seq.set_facecolor(_PANEL)
+        # Show input bits (top rows), target recall bits (middle), NTM live outputs (bottom)
+        B_w = ntm_targets.shape[1]
+        disp = np.zeros((3 * B_w + 2, T), dtype=np.float32)
+        disp[:B_w, : step_t + 1] = ntm_inputs[: step_t + 1, :B_w].T
+        disp[B_w + 1 : 2 * B_w + 1, :] = ntm_targets.T
+        disp[2 * B_w + 2 :, : step_t + 1] = ntm_outputs[: step_t + 1, :].T
+        ax_seq.imshow(disp, aspect="auto", cmap="viridis", vmin=0.0, vmax=1.0, interpolation="nearest")
+        ax_seq.axvline(step_t + 0.5, color=_GOLD, lw=2.0)
+        ax_seq.axvline(seq_len - 0.5, color=_CORAL, lw=1.4, ls="--")
+        ax_seq.axhline(B_w + 0.0, color=_BG, lw=3.0)
+        ax_seq.axhline(2 * B_w + 1.0, color=_BG, lw=3.0)
+        ax_seq.set_yticks([B_w / 2 - 0.5, B_w + 1 + B_w / 2 - 0.5, 2 * B_w + 2 + B_w / 2 - 0.5])
+        ax_seq.set_yticklabels(["Input\nStream", "Target\nRecall", "NTM\nOutput"], color=_FG, fontsize=8.2, fontweight="bold")
+        ax_seq.set_xlabel("Timestep t  (Write Phase → Cue → Recall Phase)", color=_MUTED, fontsize=8.2)
+        ax_seq.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_seq.set_title(
+            f"OOD Copy Task L={seq_len} — Live Recall ({final_acc:.1f}% Bit Acc)",
+            color=_EMERALD,
+            fontsize=9.4,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_seq.spines.values():
+            sp.set_color(_EMERALD)
+            sp.set_linewidth(1.3)
+
+        # Panel 2: Live External Memory Tape M_t (Slots x Width)
+        ax_mem.clear()
+        ax_mem.set_facecolor(_PANEL)
+        mt = memory_hist[step_t + 1]  # (N, W)
+        ax_mem.imshow(mt, aspect="auto", cmap="coolwarm", vmin=-1.5, vmax=1.5, interpolation="nearest")
+        # Highlight current write slot (gold) and read slot (cyan)
+        w_slot = int(np.argmax(write_weights[step_t]))
+        r_slot = int(np.argmax(read_weights[step_t]))
+        ax_mem.axhline(w_slot, color=_GOLD, lw=2.0, alpha=0.85, label=f"Write Head → Slot {w_slot}")
+        ax_mem.axhline(r_slot, color=_CYAN, lw=1.8, ls="--", alpha=0.90, label=f"Read Head → Slot {r_slot}")
+        ax_mem.set_xlabel("Memory Vector Dimension j", color=_MUTED, fontsize=8.2)
+        ax_mem.set_ylabel("External Tape Slot i", color=_MUTED, fontsize=8.2)
+        ax_mem.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_mem.legend(loc="lower right", fontsize=7.4, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_mem.set_title(
+            f"Live External Memory Tape M_t (t={step_t+1} | {phase})",
+            color=_VIOLET,
+            fontsize=9.4,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_mem.spines.values():
+            sp.set_color(_VIOLET)
+            sp.set_linewidth(1.3)
+
+        # Panel 3: Read & Write Head Attention Trajectories (Classic Graves et al. Diagonal Stripes!)
+        ax_att.clear()
+        ax_att.set_facecolor(_PANEL)
+        # Overlay Write weights (warm/red channel) and Read weights (cyan/green channel) across time
+        N = read_weights.shape[1]
+        rgb = np.zeros((N, T, 3), dtype=np.float32)
+        ww_p = write_weights[: step_t + 1].T  # (N, t+1)
+        wr_p = read_weights[: step_t + 1].T
+        rgb[:, : step_t + 1, 0] = np.clip(ww_p * 1.15, 0.0, 1.0)
+        rgb[:, : step_t + 1, 1] = np.clip(wr_p * 0.95 + ww_p * 0.45, 0.0, 1.0)
+        rgb[:, : step_t + 1, 2] = np.clip(wr_p * 1.15, 0.0, 1.0)
+        ax_att.imshow(rgb, aspect="auto", interpolation="nearest")
+        ax_att.axvline(seq_len - 0.5, color=_CORAL, lw=1.5, ls="--")
+        ax_att.axvline(step_t + 0.5, color=_FG, lw=1.3)
+        ax_att.plot([], [], color=_GOLD, lw=3.0, label="Write Head w_t^w")
+        ax_att.plot([], [], color=_CYAN, lw=3.0, label="Read Head w_t^r")
+        ax_att.set_xlabel("Timestep t  (Gold = Write Marching, Cyan = Read Marching)", color=_MUTED, fontsize=8.2)
+        ax_att.set_ylabel("Memory Tape Slot i", color=_MUTED, fontsize=8.2)
+        ax_att.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_att.legend(loc="lower left", fontsize=7.5, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_att.set_title(
+            "Head Attention Trajectories (Content + Shift Location Addressing)",
+            color=_CYAN,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_att.spines.values():
+            sp.set_color(_CYAN)
+            sp.set_linewidth(1.2)
+
+        # Panel 4: OOD Sequence Length Generalization — NTM vs Standard RNN (No Tape)
+        ax_ood.clear()
+        ax_ood.set_facecolor(_PANEL)
+        xs = np.arange(len(ood_lengths))
+        w = 0.35
+        ax_ood.bar(xs - w / 2, [a * 100 for a in ood_rnn_acc], width=w, color=_CORAL, alpha=0.90, label="Standard RNN (No Tape)")
+        ax_ood.bar(xs + w / 2, [a * 100 for a in ood_ntm_acc], width=w, color=_EMERALD, alpha=0.95, label="Neural Turing Machine")
+        for i in range(len(xs)):
+            ax_ood.text(xs[i] + w / 2, ood_ntm_acc[i] * 100 + 2, f"{ood_ntm_acc[i]*100:.0f}%", ha="center", color=_EMERALD, fontsize=7.6, fontweight="bold")
+            ax_ood.text(xs[i] - w / 2, ood_rnn_acc[i] * 100 + 2, f"{ood_rnn_acc[i]*100:.0f}%", ha="center", color=_CORAL, fontsize=7.6)
+        ax_ood.axvline(1.5, color=_GOLD, lw=1.5, ls="--", label="Train / OOD Boundary (L ≤ 5)")
+        ax_ood.set_xticks(xs)
+        ax_ood.set_xticklabels([f"L={l}\n({'ID' if l <= 5 else 'OOD'})" for l in ood_lengths], color=_FG, fontsize=8.0, fontweight="bold")
+        ax_ood.set_ylim(0, 114)
+        ax_ood.set_ylabel("Copy Recall Bit Accuracy (%)", color=_MUTED, fontsize=8.2)
+        ax_ood.grid(True, axis="y", color=_GRID, alpha=0.65, lw=0.7)
+        ax_ood.tick_params(colors=_MUTED, labelsize=8.0)
+        ax_ood.legend(loc="lower left", fontsize=7.3, facecolor=_BG, edgecolor=_GRID, labelcolor=_FG)
+        ax_ood.set_title(
+            "Zero-Shot OOD Sequence-Length Generalization (External Tape Advantage)",
+            color=_GOLD,
+            fontsize=9.3,
+            fontweight="bold",
+            pad=6,
+        )
+        for sp in ax_ood.spines.values():
+            sp.set_color(_GOLD)
+            sp.set_linewidth(1.2)
+
+    anim = animation.FuncAnimation(fig, _draw, frames=frame_ids, interval=1000 // fps)
+    anim.save(str(out_path), writer="pillow", fps=fps, dpi=110)
+    plt.close(fig)
+    return out_path
+
+
 __all__ = [
+    "animate_adaptive_es_hyperneat",
     "animate_es_maml_showcase",
+    "animate_evolved_ntm",
     "animate_hebbian_ood_adaptation",
     "animate_metalearn_hebbian_and_opt",
     "animate_metalearn_loss_act_pbt",

@@ -24,6 +24,7 @@
 #include "mane/enas.hpp"
 #include "mane/metalearn.hpp"
 #include "mane/es_maml.hpp"
+#include "mane/adaptive_ntm.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -2381,4 +2382,124 @@ NB_MODULE(_core, m) {
       nb::arg("inner_sigma") = 0.25f,
       nb::arg("inner_lr") = 0.30f,
       nb::arg("max_steps") = 250);
+
+  // --------------------------------------------------------------------------
+  // Adaptive ES-HyperNEAT (Risi & Stanley, 2012) & Evolvable NTMs (2014/2016)
+  // --------------------------------------------------------------------------
+  nb::class_<mane::AdaptiveESConfig>(m, "AdaptiveESConfig")
+      .def(nb::init<>())
+      .def_rw("es", &mane::AdaptiveESConfig::es)
+      .def_rw("mod_threshold", &mane::AdaptiveESConfig::mod_threshold)
+      .def_rw("lr_scale", &mane::AdaptiveESConfig::lr_scale)
+      .def_rw("abcd_scale", &mane::AdaptiveESConfig::abcd_scale)
+      .def_rw("weight_clamp", &mane::AdaptiveESConfig::weight_clamp)
+      .def_rw("max_nodes", &mane::AdaptiveESConfig::max_nodes)
+      .def_rw("max_conns", &mane::AdaptiveESConfig::max_conns);
+
+  nb::class_<mane::AdaptiveESEdge>(m, "AdaptiveESEdge")
+      .def_ro("src", &mane::AdaptiveESEdge::src)
+      .def_ro("dst", &mane::AdaptiveESEdge::dst)
+      .def_ro("w0", &mane::AdaptiveESEdge::w0)
+      .def_ro("A", &mane::AdaptiveESEdge::A)
+      .def_ro("B", &mane::AdaptiveESEdge::B)
+      .def_ro("C", &mane::AdaptiveESEdge::C)
+      .def_ro("D", &mane::AdaptiveESEdge::D)
+      .def_ro("eta", &mane::AdaptiveESEdge::eta);
+
+  nb::class_<mane::AdaptiveESSubstrate>(m, "AdaptiveESSubstrate")
+      .def_ro("num_inputs", &mane::AdaptiveESSubstrate::num_inputs)
+      .def_ro("num_hidden", &mane::AdaptiveESSubstrate::num_hidden)
+      .def_ro("num_outputs", &mane::AdaptiveESSubstrate::num_outputs)
+      .def_ro("node_coords", &mane::AdaptiveESSubstrate::node_coords)
+      .def_ro("node_types", &mane::AdaptiveESSubstrate::node_types)
+      .def_ro("node_bias", &mane::AdaptiveESSubstrate::node_bias)
+      .def_ro("node_is_mod", &mane::AdaptiveESSubstrate::node_is_mod)
+      .def_ro("edges", &mane::AdaptiveESSubstrate::edges)
+      .def_ro("quad_rects", &mane::AdaptiveESSubstrate::quad_rects);
+
+  nb::class_<mane::AdaptiveESBatch>(m, "AdaptiveESBatch")
+      .def_ro("node_bias", &mane::AdaptiveESBatch::node_bias)
+      .def_ro("node_is_mod", &mane::AdaptiveESBatch::node_is_mod)
+      .def_ro("node_count", &mane::AdaptiveESBatch::node_count)
+      .def_ro("edge_w0", &mane::AdaptiveESBatch::edge_w0)
+      .def_ro("edge_abcd_eta", &mane::AdaptiveESBatch::edge_abcd_eta)
+      .def_ro("num_inputs", &mane::AdaptiveESBatch::num_inputs)
+      .def_ro("num_outputs", &mane::AdaptiveESBatch::num_outputs);
+
+  nb::class_<mane::AdaptiveTMazeTrace>(m, "AdaptiveTMazeTrace")
+      .def_ro("trial_choices", &mane::AdaptiveTMazeTrace::trial_choices)
+      .def_ro("trial_high_arm", &mane::AdaptiveTMazeTrace::trial_high_arm)
+      .def_ro("trial_rewards", &mane::AdaptiveTMazeTrace::trial_rewards)
+      .def_ro("trial_weights", &mane::AdaptiveTMazeTrace::trial_weights)
+      .def_ro("trial_mod_level", &mane::AdaptiveTMazeTrace::trial_mod_level)
+      .def_ro("total_reward", &mane::AdaptiveTMazeTrace::total_reward)
+      .def_ro("post_switch_acc", &mane::AdaptiveTMazeTrace::post_switch_acc);
+
+  m.def(
+      "adaptive_es_develop_genome",
+      &mane::adaptive_es_develop_genome,
+      nb::arg("cppn"),
+      nb::arg("input_coords"),
+      nb::arg("output_coords"),
+      nb::arg("config"),
+      nb::arg("record_quadtree") = false);
+  m.def(
+      "adaptive_es_develop_batch",
+      &mane::adaptive_es_develop_batch,
+      nb::arg("cppns"),
+      nb::arg("input_coords"),
+      nb::arg("output_coords"),
+      nb::arg("config"));
+  m.def(
+      "adaptive_es_tmaze_rollout",
+      &mane::adaptive_es_tmaze_rollout,
+      nb::arg("batch"),
+      nb::arg("rng_key"),
+      nb::arg("num_lifetimes") = 4,
+      nb::arg("num_trials") = 8,
+      nb::arg("switch_trial") = 4,
+      nb::arg("weight_clamp") = 4.0f);
+  m.def(
+      "adaptive_es_tmaze_record",
+      &mane::adaptive_es_tmaze_record,
+      nb::arg("sub"),
+      nb::arg("initial_high_arm") = -1,
+      nb::arg("num_trials") = 8,
+      nb::arg("switch_trial") = 4,
+      nb::arg("weight_clamp") = 4.0f,
+      nb::arg("enable_plasticity") = true);
+
+  nb::class_<mane::NtmConfig>(m, "NtmConfig")
+      .def(nb::init<>())
+      .def_rw("input_dim", &mane::NtmConfig::input_dim)
+      .def_rw("output_dim", &mane::NtmConfig::output_dim)
+      .def_rw("hidden_dim", &mane::NtmConfig::hidden_dim)
+      .def_rw("mem_slots", &mane::NtmConfig::mem_slots)
+      .def_rw("mem_width", &mane::NtmConfig::mem_width);
+
+  nb::class_<mane::NtmEpisodeTrace>(m, "NtmEpisodeTrace")
+      .def_ro("outputs", &mane::NtmEpisodeTrace::outputs)
+      .def_ro("read_weights", &mane::NtmEpisodeTrace::read_weights)
+      .def_ro("write_weights", &mane::NtmEpisodeTrace::write_weights)
+      .def_ro("memory_hist", &mane::NtmEpisodeTrace::memory_hist)
+      .def_ro("mse", &mane::NtmEpisodeTrace::mse)
+      .def_ro("bit_accuracy", &mane::NtmEpisodeTrace::bit_accuracy);
+
+  m.def("ntm_num_params", &mane::ntm_num_params, nb::arg("config"));
+  m.def(
+      "ntm_copy_rollout",
+      &mane::ntm_copy_rollout,
+      nb::arg("params"),
+      nb::arg("config"),
+      nb::arg("inputs"),
+      nb::arg("targets"),
+      nb::arg("mask"));
+  m.def(
+      "ntm_copy_record",
+      &mane::ntm_copy_record,
+      nb::arg("params_1d"),
+      nb::arg("config"),
+      nb::arg("input_seq"),
+      nb::arg("target_seq"),
+      nb::arg("mask_seq"));
 }

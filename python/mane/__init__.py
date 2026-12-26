@@ -1,6 +1,7 @@
 """MANE: Minimal MLX-Accelerated NeuroEvolution library with a C++20/Metal core."""
 
 from mane import benchmarks, functional, viz
+from mane.adaptive_ntm import AdaptiveESHyperNEAT, EvolvedNTM, NeuralTuringMachine
 from mane.benchmarks import CartPole, rastrigin, rosenbrock, sphere
 from mane.codeepneat import CdnMLXModel, CoDeepNEAT
 from mane.cppn import CPPN
@@ -51,6 +52,7 @@ __version__ = "0.1.0"
 
 __all__ = [
     "__version__",
+    "AdaptiveESHyperNEAT",
     "AmoebaMLXModel",
     "AmoebaNet",
     "BackpropNEAT",
@@ -73,6 +75,7 @@ __all__ = [
     "ESMAML",
     "ESMAMLCartPole",
     "ESMAMLNav",
+    "EvolvedNTM",
     "EvolvedOptimizer",
     "EvolvedRecurrentCell",
     "EvolvedSequenceModel",
@@ -98,6 +101,7 @@ __all__ = [
     "NCA",
     "NDP",
     "NEAT",
+    "NeuralTuringMachine",
     "NSLC",
     "NoveltyArchive",
     "NoveltySearch",
