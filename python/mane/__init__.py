@@ -24,7 +24,9 @@ from mane.es_maml import ESMAML, ESMAMLCartPole, ESMAMLNav
 from mane.hyperneat import HyperNEAT, MultiAgentHyperNEAT, MultiAgentSubstrate, Substrate
 from mane.hypernetwork import DCTEncoder, HyperNetwork, HyperRNN
 from mane.interactive3d import InteractiveCPPN3D
+from mane.lve import LatentVariableEvolution, PlatformerLevelVAE
 from mane.map_elites import CMAMAE, CMAME, CMAMEGA, MAPElites, MEES
+from mane.model_merge import DataFlowMergedModel, DataFlowModelMerge, EvolutionaryModelMerge, merge_mlx_models
 from mane.metalearn import (
     EvolvedOptimizer,
     GLO,
@@ -47,6 +49,7 @@ from mane.poet_gym import BipedalWalkerPOET, GymPoetEnv, PoetGymConfig
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.rtneat import RtNEAT, RtNeatArena
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
+from mane.world_model import MDNRNN, VisionVAE, VisualDodgeArena, WorldModel
 
 __version__ = "0.1.0"
 
@@ -70,11 +73,14 @@ __all__ = [
     "DCTEncoder",
     "DIP",
     "DPPN",
+    "DataFlowMergedModel",
+    "DataFlowModelMerge",
     "EnhancedPOET",
     "ESHyperNEAT",
     "ESMAML",
     "ESMAMLCartPole",
     "ESMAMLNav",
+    "EvolutionaryModelMerge",
     "EvolvedNTM",
     "EvolvedOptimizer",
     "EvolvedRecurrentCell",
@@ -89,8 +95,10 @@ __all__ = [
     "HyperNetwork",
     "HyperRNN",
     "InteractiveCPPN3D",
+    "LatentVariableEvolution",
     "LifelongNDP",
     "MAPElites",
+    "MDNRNN",
     "MEES",
     "MazeRobot",
     "MetaLearnedOptimizer",
@@ -111,6 +119,7 @@ __all__ = [
     "PBT",
     "PangaeaActivation",
     "PlanarWalker",
+    "PlatformerLevelVAE",
     "POET",
     "PoetEnv",
     "PoetGymConfig",
@@ -126,8 +135,12 @@ __all__ = [
     "Substrate",
     "TaylorGLO",
     "TaylorGLOLoss",
+    "VisionVAE",
+    "VisualDodgeArena",
+    "WorldModel",
     "benchmarks",
     "functional",
+    "merge_mlx_models",
     "rastrigin",
     "rosenbrock",
     "sphere",

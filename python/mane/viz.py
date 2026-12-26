@@ -4395,6 +4395,11 @@ def animate_poet_gym_showcase(
         plt.close(fig)
 
 
+from mane.genai_viz import (
+    animate_latent_variable_evolution,
+    animate_model_merging,
+    animate_world_model,
+)
 from mane.metalearn_viz import (
     animate_adaptive_es_hyperneat,
     animate_es_maml_showcase,
@@ -4432,9 +4437,11 @@ __all__ = [
     "animate_hebbian_ood_adaptation",
     "animate_hyperneat_evolution",
     "animate_hypernetworks_showcase",
+    "animate_latent_variable_evolution",
     "animate_map_elites_lineage",
     "animate_metalearn_hebbian_and_opt",
     "animate_metalearn_loss_act_pbt",
+    "animate_model_merging",
     "animate_multiagent_hyperneat_evolution",
     "animate_nca_family",
     "animate_ndp_family",
@@ -4446,6 +4453,7 @@ __all__ = [
     "animate_qd_illumination",
     "animate_robots_showcase",
     "animate_rtneat_arena",
+    "animate_world_model",
     "draw_amoeba_aging_window",
     "draw_amoeba_cell_dag",
     "draw_backprop_neat_topology",

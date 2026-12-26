@@ -25,6 +25,7 @@
 #include "mane/metalearn.hpp"
 #include "mane/es_maml.hpp"
 #include "mane/adaptive_ntm.hpp"
+#include "mane/genai.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -2502,4 +2503,90 @@ NB_MODULE(_core, m) {
       nb::arg("input_seq"),
       nb::arg("target_seq"),
       nb::arg("mask_seq"));
+
+  // --------------------------------------------------------------------------
+  // Chapter 13: Synergies with Generative AI
+  //   Evolutionary Model Merging (PS: Task Arithmetic, SLERP, TIES, DARE-TIES
+  //   & DFS Layer-Stacking) + Platformer Jump-Physics A* Evaluator (LVE)
+  // --------------------------------------------------------------------------
+  m.def(
+      "merge_task_arithmetic",
+      &mane::merge_task_arithmetic,
+      nb::arg("base"),
+      nb::arg("models"),
+      nb::arg("weights"));
+  m.def(
+      "merge_slerp",
+      &mane::merge_slerp,
+      nb::arg("w_a"),
+      nb::arg("w_b"),
+      nb::arg("t"));
+  m.def(
+      "merge_ties",
+      &mane::merge_ties,
+      nb::arg("base"),
+      nb::arg("models"),
+      nb::arg("weights"),
+      nb::arg("densities"),
+      nb::arg("global_scale") = 1.0f);
+  m.def(
+      "merge_dare_ties",
+      &mane::merge_dare_ties,
+      nb::arg("base"),
+      nb::arg("models"),
+      nb::arg("weights"),
+      nb::arg("drop_rates"),
+      nb::arg("rng_key"),
+      nb::arg("global_scale") = 1.0f);
+
+  nb::class_<mane::DfsStepGene>(m, "DfsStepGene")
+      .def(nb::init<>())
+      .def_rw("model_idx", &mane::DfsStepGene::model_idx)
+      .def_rw("layer_idx", &mane::DfsStepGene::layer_idx)
+      .def_rw("scale", &mane::DfsStepGene::scale)
+      .def_rw("active", &mane::DfsStepGene::active);
+
+  nb::class_<mane::DfsMergeGenome>(m, "DfsMergeGenome")
+      .def(nb::init<>())
+      .def_rw("id", &mane::DfsMergeGenome::id)
+      .def_rw("steps", &mane::DfsMergeGenome::steps)
+      .def_rw("head_logits", &mane::DfsMergeGenome::head_logits)
+      .def_rw("fitness", &mane::DfsMergeGenome::fitness);
+
+  nb::class_<mane::DfsMergeConfig>(m, "DfsMergeConfig")
+      .def(nb::init<>())
+      .def_rw("popsize", &mane::DfsMergeConfig::popsize)
+      .def_rw("num_models", &mane::DfsMergeConfig::num_models)
+      .def_rw("num_layers_per_model", &mane::DfsMergeConfig::num_layers_per_model)
+      .def_rw("max_steps", &mane::DfsMergeConfig::max_steps)
+      .def_rw("tournament_size", &mane::DfsMergeConfig::tournament_size)
+      .def_rw("elitism", &mane::DfsMergeConfig::elitism)
+      .def_rw("mutate_rate", &mane::DfsMergeConfig::mutate_rate)
+      .def_rw("crossover_rate", &mane::DfsMergeConfig::crossover_rate);
+
+  nb::class_<mane::DfsMergeState>(m, "DfsMergeState")
+      .def_ro("population", &mane::DfsMergeState::population)
+      .def_ro("best_genome", &mane::DfsMergeState::best_genome)
+      .def_ro("best_fitness", &mane::DfsMergeState::best_fitness)
+      .def_ro("has_best", &mane::DfsMergeState::has_best)
+      .def_ro("generation", &mane::DfsMergeState::generation);
+
+  m.def("dfs_merge_init", &mane::dfs_merge_init, nb::arg("config"), nb::arg("seed") = 0);
+  m.def("dfs_merge_ask", &mane::dfs_merge_ask, nb::arg("state"));
+  m.def("dfs_merge_tell", &mane::dfs_merge_tell, nb::arg("state"), nb::arg("fitness"), nb::arg("config"));
+
+  nb::class_<mane::PlatformerEvalResult>(m, "PlatformerEvalResult")
+      .def_ro("playable", &mane::PlatformerEvalResult::playable)
+      .def_ro("progress", &mane::PlatformerEvalResult::progress)
+      .def_ro("path_length", &mane::PlatformerEvalResult::path_length)
+      .def_ro("num_jumps", &mane::PlatformerEvalResult::num_jumps)
+      .def_ro("coins_collected", &mane::PlatformerEvalResult::coins_collected)
+      .def_ro("num_hazards", &mane::PlatformerEvalResult::num_hazards)
+      .def_ro("num_gaps", &mane::PlatformerEvalResult::num_gaps)
+      .def_ro("solid_density", &mane::PlatformerEvalResult::solid_density)
+      .def_ro("difficulty", &mane::PlatformerEvalResult::difficulty)
+      .def_ro("path_xy", &mane::PlatformerEvalResult::path_xy);
+
+  m.def("evaluate_platformer_level", &mane::evaluate_platformer_level, nb::arg("tile_grid"));
+  m.def("evaluate_platformer_batch", &mane::evaluate_platformer_batch, nb::arg("tile_grids"));
 }
