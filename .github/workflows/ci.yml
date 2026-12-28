@@ -47,6 +47,7 @@ jobs:
             tests/test_map_elites.py \
             tests/test_qd_emitters.py \
             tests/test_dip_and_codeepneat.py \
-            tests/test_rtneat_and_3d.py \
+            tests/test_rtneat_and_interactive3d.py \
             tests/test_enas.py \
-            tests/test_genai.py
+            tests/test_genai.py \
+            tests/test_viz.py
