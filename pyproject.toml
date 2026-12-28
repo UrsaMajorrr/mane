@@ -5,20 +5,56 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "mane"
 version = "0.1.0"
-description = "MANE: Minimal MLX-Accelerated NeuroEvolution library with a C++20/Metal functional core"
+description = "MANE: MLX-Accelerated NeuroEvolution library with a C++20 + JIT Metal functional core"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.11"
+keywords = [
+    "neuroevolution",
+    "mlx",
+    "apple-silicon",
+    "metal",
+    "neat",
+    "hyperneat",
+    "es-hyperneat",
+    "quality-diversity",
+    "map-elites",
+    "neural-cellular-automata",
+    "meta-learning",
+    "model-merging",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: C++",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
     "mlx>=0.20",
+    "numpy>=1.26",
 ]
+
+[project.urls]
+Homepage = "https://github.com/UrsaMajorrr/mane"
+Repository = "https://github.com/UrsaMajorrr/mane"
+Issues = "https://github.com/UrsaMajorrr/mane/issues"
 
 [project.optional-dependencies]
 viz = [
     "matplotlib>=3.8",
-    "numpy>=1.26",
     "pillow>=10.0",
 ]
 poet = [
+    "gymnasium[box2d]>=1.0",
+]
+all = [
+    "matplotlib>=3.8",
+    "pillow>=10.0",
     "gymnasium[box2d]>=1.0",
 ]
 dev = [
@@ -27,7 +63,6 @@ dev = [
     "scikit-build-core>=0.10",
     "ninja",
     "matplotlib>=3.8",
-    "numpy>=1.26",
     "pillow>=10.0",
 ]
 

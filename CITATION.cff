@@ -1,0 +1,21 @@
+cff-version: 1.2.0
+title: "MANE: MLX-Accelerated NeuroEvolution"
+message: "If you use MANE in your research or projects, please cite it using this metadata."
+type: software
+authors:
+  - alias: UrsaMajorrr
+repository-code: "https://github.com/UrsaMajorrr/mane"
+url: "https://github.com/UrsaMajorrr/mane"
+license: MIT
+version: "0.1.0"
+keywords:
+  - neuroevolution
+  - mlx
+  - apple-silicon
+  - metal
+  - neat
+  - hyperneat
+  - quality-diversity
+  - map-elites
+  - neural-cellular-automata
+  - meta-learning
