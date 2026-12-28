@@ -41,6 +41,7 @@ dependencies = [
 
 [project.urls]
 Homepage = "https://github.com/UrsaMajorrr/mane"
+Documentation = "https://ursamajorrr.github.io/mane/"
 Repository = "https://github.com/UrsaMajorrr/mane"
 Issues = "https://github.com/UrsaMajorrr/mane/issues"
 

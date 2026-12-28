@@ -1,0 +1,85 @@
+site_name: MANE
+site_description: MLX-Accelerated NeuroEvolution for Apple Silicon (C++20 + JIT Metal + zero-copy nanobind)
+site_url: https://ursamajorrr.github.io/mane/
+repo_name: UrsaMajorrr/mane
+repo_url: https://github.com/UrsaMajorrr/mane
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: cyan
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.code.annotate
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            allow_inspection: false
+            docstring_style: numpy
+            show_source: true
+            show_root_heading: true
+            show_root_full_path: false
+            show_signature_annotations: true
+            separate_signature: true
+            members_order: source
+            heading_level: 2
+
+markdown_extensions:
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.arithmatex:
+      generic: true
+  - tables
+  - toc:
+      permalink: true
+
+nav:
+  - Home: index.md
+  - Getting Started: getting-started.md
+  - Architecture & Metal: architecture.md
+  - Tutorials: tutorials.md
+  - Visual Gallery: gallery.md
+  - API Reference:
+      - Evolution Strategies & Policy: api/strategies.md
+      - NEAT, HyperNEAT & Indirect Encodings: api/indirect.md
+      - Quality-Diversity (NS, NSLC, MAP-Elites): api/qd.md
+      - Deep Neuroevolution & ENAS: api/deep_nas.md
+      - Cellular, Developmental & Open-Ended: api/dev_poet.md
+      - Meta-Learning & Plasticity: api/metalearn.md
+      - Generative AI Synergies: api/genai.md
+      - Environments & Benchmarks: api/envs.md
