@@ -1,5 +1,6 @@
 # MANE — MLX-Accelerated NeuroEvolution
 
+[![CI](https://github.com/UrsaMajorrr/mane/actions/workflows/ci.yml/badge.svg)](https://github.com/UrsaMajorrr/mane/actions/workflows/ci.yml)
 [![Apple Silicon Metal](https://img.shields.io/badge/Apple%20Silicon-Metal%20GPU-000000?logo=apple)](https://github.com/ml-explore/mlx)
 [![C++20 + nanobind](https://img.shields.io/badge/Core-C%2B%2B20%20%2B%20JIT%20Metal-00599C?logo=cplusplus)](csrc/mane)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python)](pyproject.toml)

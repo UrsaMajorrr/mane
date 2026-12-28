@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-macos:
+    name: Build C++20/MLX Extension (macOS Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools (cmake, ninja)
+        run: brew install cmake ninja
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Build & install MANE C++20 + nanobind extension from source
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python ".[dev]"
+
+      - name: Verify Python syntax, package metadata, and compiled extension
+        run: |
+          .venv/bin/python -m py_compile python/mane/*.py
+          .venv/bin/python -c "
+          import pathlib, tomllib
+          meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text())
+          assert meta['project']['name'] == 'mane'
+          so_files = list(pathlib.Path('.venv').rglob('_core*.so'))
+          assert so_files, 'Compiled _core extension missing!'
+          print('Verified compiled C++20 extension:', so_files[0])
+          "
+
+      - name: Run pytest (when Metal GPU is available)
+        run: |
+          if .venv/bin/python -c "import mlx.core as mx; mx.eval(mx.array([1.0]))" 2>/dev/null; then
+            SDL_VIDEODRIVER=dummy .venv/bin/pytest -q tests
+          else
+            echo "Skipping runtime Metal tests on headless VM without Metal GPU access."
+          fi

@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a build error, numerical bug, or Metal kernel issue in MANE
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Code snippet or command to reproduce the issue.
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: "e.g., macOS 15.2, M3 Max, Python 3.12, mlx 0.32.5"
+      placeholder: "macOS ..., M-series chip, Python ..., mlx ..."
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Output / Logs
+      render: shell
