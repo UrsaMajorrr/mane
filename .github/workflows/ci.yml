@@ -5,17 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
-  build-macos:
-    name: Build C++20/MLX Extension (macOS Apple Silicon)
-    runs-on: macos-15
+  build-and-test:
+    name: Build C++20/MLX Extension & Test (CPU)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install build tools (cmake, ninja)
-        run: brew install cmake ninja
+      - name: Install C++20 build prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libblas-dev liblapack-dev liblapacke-dev
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -28,24 +31,22 @@ jobs:
       - name: Build & install MANE C++20 + nanobind extension from source
         run: |
           uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python ".[dev]"
+          uv pip install --python .venv/bin/python "mlx[cpu]>=0.20" nanobind scikit-build-core ninja pytest numpy matplotlib pillow
+          uv pip install --python .venv/bin/python --no-deps --no-build-isolation -e .
 
-      - name: Verify Python syntax, package metadata, and compiled extension
+      - name: Run C++20 + MLX CPU test suite
         run: |
-          .venv/bin/python -m py_compile python/mane/*.py
-          .venv/bin/python -c "
-          import pathlib, tomllib
-          meta = tomllib.loads(pathlib.Path('pyproject.toml').read_text())
-          assert meta['project']['name'] == 'mane'
-          so_files = list(pathlib.Path('.venv').rglob('_core*.so'))
-          assert so_files, 'Compiled _core extension missing!'
-          print('Verified compiled C++20 extension:', so_files[0])
-          "
-
-      - name: Run pytest (when Metal GPU is available)
-        run: |
-          if .venv/bin/python -c "import mlx.core as mx; mx.eval(mx.array([1.0]))" 2>/dev/null; then
-            SDL_VIDEODRIVER=dummy .venv/bin/pytest -q tests
-          else
-            echo "Skipping runtime Metal tests on headless VM without Metal GPU access."
-          fi
+          .venv/bin/pytest -q \
+            tests/test_strategies.py \
+            tests/test_policy.py \
+            tests/test_benchmarks.py \
+            tests/test_neat.py \
+            tests/test_hyperneat.py \
+            tests/test_cppn.py \
+            tests/test_novelty.py \
+            tests/test_map_elites.py \
+            tests/test_qd_emitters.py \
+            tests/test_dip_and_codeepneat.py \
+            tests/test_rtneat_and_3d.py \
+            tests/test_enas.py \
+            tests/test_genai.py
