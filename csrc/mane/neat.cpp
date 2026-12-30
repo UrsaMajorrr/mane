@@ -577,12 +577,34 @@ NeatState neat_init(const NeatConfig& config, uint64_t seed) {
       g.nodes.push_back(NeatNodeGene{out_id, NeatNodeType::Output, b, config.output_activation});
     }
     if (config.initial_full_connect) {
-      for (int i = 0; i < config.num_inputs; ++i) {
+      float p_conn = clampf(config.initial_connect_prob, 0.0f, 1.0f);
+      if (p_conn >= 0.9999f) {
+        for (int i = 0; i < config.num_inputs; ++i) {
+          for (int o = 0; o < config.num_outputs; ++o) {
+            int32_t out_id = config.num_inputs + o;
+            int32_t innov = get_or_create_innovation(st, i, out_id);
+            float w = clampf(rng.normal(config.weight_init_std), -config.weight_clamp, config.weight_clamp);
+            g.connections.push_back(NeatConnGene{i, out_id, w, true, innov});
+          }
+        }
+      } else {
         for (int o = 0; o < config.num_outputs; ++o) {
           int32_t out_id = config.num_inputs + o;
-          int32_t innov = get_or_create_innovation(st, i, out_id);
-          float w = clampf(rng.normal(config.weight_init_std), -config.weight_clamp, config.weight_clamp);
-          g.connections.push_back(NeatConnGene{i, out_id, w, true, innov});
+          int added_for_o = 0;
+          for (int i = 0; i < config.num_inputs; ++i) {
+            if (rng.uniform() < p_conn) {
+              int32_t innov = get_or_create_innovation(st, i, out_id);
+              float w = clampf(rng.normal(config.weight_init_std), -config.weight_clamp, config.weight_clamp);
+              g.connections.push_back(NeatConnGene{i, out_id, w, true, innov});
+              ++added_for_o;
+            }
+          }
+          if (added_for_o == 0 && p_conn > 0.0f) {
+            int i = rng.randint(config.num_inputs);
+            int32_t innov = get_or_create_innovation(st, i, out_id);
+            float w = clampf(rng.normal(config.weight_init_std), -config.weight_clamp, config.weight_clamp);
+            g.connections.push_back(NeatConnGene{i, out_id, w, true, innov});
+          }
         }
       }
       sort_connections(g);

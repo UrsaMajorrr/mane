@@ -4419,6 +4419,8 @@ from mane.nas_viz import (
     draw_soft_order_routing,
 )
 
+from mane.symbolic_viz import animate_symbolic_arc
+
 __all__ = [
     "CartPoleTrajectory",
     "OptimizationHistory2D",
@@ -4453,6 +4455,7 @@ __all__ = [
     "animate_qd_illumination",
     "animate_robots_showcase",
     "animate_rtneat_arena",
+    "animate_symbolic_arc",
     "animate_world_model",
     "draw_amoeba_aging_window",
     "draw_amoeba_cell_dag",

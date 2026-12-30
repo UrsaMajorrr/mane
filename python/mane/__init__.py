@@ -49,6 +49,15 @@ from mane.poet_gym import BipedalWalkerPOET, GymPoetEnv, PoetGymConfig
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.rtneat import RtNEAT, RtNeatArena
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
+from mane.symbolic import (
+    ARCTask,
+    CoEvolvedNEATPruner,
+    FixedMLPDagPruner,
+    ObjectiveDagGP,
+    QDDagSearch,
+    RandomDagSearch,
+    make_arc_benchmark,
+)
 from mane.world_model import MDNRNN, VisionVAE, VisualDodgeArena, WorldModel
 
 __version__ = "0.1.0"
@@ -56,6 +65,7 @@ __version__ = "0.1.0"
 __all__ = [
     "__version__",
     "AdaptiveESHyperNEAT",
+    "ARCTask",
     "AmoebaMLXModel",
     "AmoebaNet",
     "BackpropNEAT",
@@ -69,6 +79,7 @@ __all__ = [
     "CMAMEGA",
     "CdnMLXModel",
     "CoDeepNEAT",
+    "CoEvolvedNEATPruner",
     "CPPN",
     "DCTEncoder",
     "DIP",
@@ -85,6 +96,7 @@ __all__ = [
     "EvolvedOptimizer",
     "EvolvedRecurrentCell",
     "EvolvedSequenceModel",
+    "FixedMLPDagPruner",
     "GCA",
     "GLO",
     "GLOLoss",
@@ -113,6 +125,7 @@ __all__ = [
     "NSLC",
     "NoveltyArchive",
     "NoveltySearch",
+    "ObjectiveDagGP",
     "OctopusArm",
     "OpenAIES",
     "PANGAEA",
@@ -125,6 +138,8 @@ __all__ = [
     "PoetGymConfig",
     "PoetNiche",
     "Policy",
+    "QDDagSearch",
+    "RandomDagSearch",
     "RecurrentNAS",
     "RtNEAT",
     "RtNeatArena",
@@ -140,6 +155,7 @@ __all__ = [
     "WorldModel",
     "benchmarks",
     "functional",
+    "make_arc_benchmark",
     "merge_mlx_models",
     "rastrigin",
     "rosenbrock",

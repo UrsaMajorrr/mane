@@ -1,4 +1,5 @@
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
@@ -26,6 +27,7 @@
 #include "mane/es_maml.hpp"
 #include "mane/adaptive_ntm.hpp"
 #include "mane/genai.hpp"
+#include "mane/symbolic.hpp"
 #include "mane/robots.hpp"
 #include "mane/strategies.hpp"
 
@@ -462,6 +464,7 @@ NB_MODULE(_core, m) {
       .def_rw("allowed_hidden_activations", &mane::NeatConfig::allowed_hidden_activations)
       .def_rw("activation_mutate_rate", &mane::NeatConfig::activation_mutate_rate)
       .def_rw("initial_full_connect", &mane::NeatConfig::initial_full_connect)
+      .def_rw("initial_connect_prob", &mane::NeatConfig::initial_connect_prob)
       .def_rw("weight_init_std", &mane::NeatConfig::weight_init_std)
       .def_rw("weight_mutate_rate", &mane::NeatConfig::weight_mutate_rate)
       .def_rw("weight_perturb_rate", &mane::NeatConfig::weight_perturb_rate)
@@ -2589,4 +2592,36 @@ NB_MODULE(_core, m) {
 
   m.def("evaluate_platformer_level", &mane::evaluate_platformer_level, nb::arg("tile_grid"));
   m.def("evaluate_platformer_batch", &mane::evaluate_platformer_batch, nb::arg("tile_grids"));
+
+  // --------------------------------------------------------------------------
+  // Neuro-Symbolic ARC Typed Expression DAG Engine
+  // --------------------------------------------------------------------------
+  nb::class_<mane::DagNode>(m, "DagNode")
+      .def(nb::init<>())
+      .def(nb::init<int, int, int>(), nb::arg("op_id"), nb::arg("arg0") = 0, nb::arg("arg1") = 0)
+      .def_rw("op_id", &mane::DagNode::op_id)
+      .def_rw("arg0", &mane::DagNode::arg0)
+      .def_rw("arg1", &mane::DagNode::arg1);
+
+  nb::class_<mane::DagEvalResult>(m, "DagEvalResult")
+      .def_ro("exact_match", &mane::DagEvalResult::exact_match)
+      .def_ro("cell_fitness", &mane::DagEvalResult::cell_fitness)
+      .def_ro("semantic_hash", &mane::DagEvalResult::semantic_hash)
+      .def_ro("bd0", &mane::DagEvalResult::bd0)
+      .def_ro("bd1", &mane::DagEvalResult::bd1)
+      .def_ro("length", &mane::DagEvalResult::length)
+      .def_ro("features", &mane::DagEvalResult::features);
+
+  m.def("symbolic_primitive_names", &mane::symbolic_primitive_names);
+  m.def("symbolic_op_families", &mane::symbolic_op_families);
+  m.def("symbolic_family_names", &mane::symbolic_family_names);
+  m.def("symbolic_dag_exec", &mane::symbolic_dag_exec, nb::arg("grid"), nb::arg("nodes"));
+  m.def("symbolic_dag_trace", &mane::symbolic_dag_trace, nb::arg("grid"), nb::arg("nodes"));
+  m.def("symbolic_dag_to_string", &mane::symbolic_dag_to_string, nb::arg("nodes"));
+  m.def(
+      "symbolic_dag_eval_batch",
+      &mane::symbolic_dag_eval_batch,
+      nb::arg("train_inputs"),
+      nb::arg("train_outputs"),
+      nb::arg("programs"));
 }

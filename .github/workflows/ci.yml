@@ -50,4 +50,5 @@ jobs:
             tests/test_rtneat_and_interactive3d.py \
             tests/test_enas.py \
             tests/test_genai.py \
+            tests/test_symbolic.py \
             tests/test_viz.py
