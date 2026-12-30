@@ -40,12 +40,6 @@ void validate_ca_neat_config(const CaNeatConfig& cfg) {
   }
 }
 
-int pick_c_bucket(int c) {
-  if (c <= 8) return 8;
-  if (c <= 16) return 16;
-  return 32;
-}
-
 uint32_t key_to_seed32(const mx::array& rng_key, uint32_t salt) {
   auto k = mx::contiguous(mx::astype(mx::reshape(rng_key, {-1}), mx::uint32));
   mx::eval(k);
@@ -116,30 +110,20 @@ mx::array maxpool3x3_alive(const mx::array& alpha, bool wrap_boundary) {
   return m;
 }
 
-// Fused single-dispatch Metal NCA step for population grids (P, H, W, C) with per-genome weights (P, num_params).
-// Zero intermediate (P, H, W, perc_dim) allocation!
-mx::array metal_nca_step_pop(
+// Single-dispatch fused Metal 3x3 post-step alive masking (replaces 11+ MLX slice/max ops!)
+mx::array metal_nca_post_alive(
     const mx::array& grid,
-    const mx::array& params,
-    const NcaConfig& cfg,
-    uint32_t seed32) {
-  int P = grid.shape(0), H = grid.shape(1), W = grid.shape(2), C = cfg.channels;
-  int hid = cfg.hidden_dim;
-  int stride = params.shape(1);
-  int perc_mult = cfg.use_laplacian ? 4 : 3;
-  int perc_dim = perc_mult * C;
-
-  // Stage 1: fused perceive + 2-layer ReLU MLP + stochastic fire mask + pre-alive mask
-  static const auto step_kernel = mx::fast::metal_kernel(
-      "mane_nca_step_pop_t",
-      {"grid", "params", "meta", "fparams"},
-      {"grid_mid"},
+    int alpha_ch,
+    float alive_th,
+    bool wrap_boundary) {
+  static const auto alive_kernel = mx::fast::metal_kernel(
+      "mane_nca_post_alive",
+      {"grid", "meta", "fparams"},
+      {"out"},
       R"(
         uint tid = thread_position_in_grid.x;
         uint P = uint(meta[0]), H = uint(meta[1]), W = uint(meta[2]), C = uint(meta[3]);
-        uint HID = uint(meta[4]), stride = uint(meta[5]);
-        int alpha_ch = meta[6], use_lap = meta[7], wrap_b = meta[8];
-        uint seed = uint(meta[9]);
+        int alpha_ch = meta[4], wrap_b = meta[5];
         uint total = P * H * W;
         if (tid >= total) return;
 
@@ -148,16 +132,84 @@ mx::array metal_nca_step_pop(
         uint rem = tid - p * hw;
         uint y = rem / W;
         uint x = rem - y * W;
-
-        float fire_rate = fparams[0];
-        float alive_th = fparams[1];
-        float step_sz = fparams[2];
-        float clamp_v = fparams[3];
+        float alive_th = fparams[0];
 
         device const float* gbase = grid + p * hw * C;
-        device float* obase = grid_mid + tid * C;
+        float max_a = 0.0f;
+        for (int dy = -1; dy <= 1; ++dy) {
+          int ny = int(y) + dy;
+          if (wrap_b != 0) ny = (ny + int(H)) % int(H);
+          if (ny < 0 || ny >= int(H)) continue;
+          for (int dx = -1; dx <= 1; ++dx) {
+            int nx = int(x) + dx;
+            if (wrap_b != 0) nx = (nx + int(W)) % int(W);
+            if (nx < 0 || nx >= int(W)) continue;
+            float av = gbase[(uint(ny) * W + uint(nx)) * C + uint(alpha_ch)];
+            if (av > max_a) max_a = av;
+          }
+        }
+        device const float* src = gbase + (y * W + x) * C;
+        device float* dst = out + tid * C;
+        if (max_a > alive_th) {
+          for (uint c = 0; c < C; ++c) dst[c] = src[c];
+        } else {
+          for (uint c = 0; c < C; ++c) dst[c] = 0.0f;
+        }
+      )");
 
-        // Pre-alive check over 3x3 neighborhood
+  int P = grid.shape(0), H = grid.shape(1), W = grid.shape(2), C = grid.shape(3);
+  int total = kernels::checked_total_threads(P, H, W, "nca_post_alive");
+  auto meta = mx::array({P, H, W, C, alpha_ch, wrap_boundary ? 1 : 0}, mx::int32);
+  auto fparams = mx::array({alive_th}, mx::float32);
+  int tg = kernels::pick_threadgroup_x(total);
+  return alive_kernel(
+      {grid, meta, fparams},
+      {{P, H, W, C}},
+      {mx::float32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device())[0];
+}
+
+// High-throughput hybrid Metal + hardware-GEMM NCA population step:
+//   1. Fused Metal perception + pre-alive + stochastic fire mask -> perc (P, H*W, perc_dim), state_flag (P, H*W)
+//   2. Hardware simdgroup_matrix batched mx::matmul for the 2-layer ReLU MLP (zero per-pixel W1/W2 streaming!)
+//   3. Fused Metal apply + clamp + 1-dispatch post-alive mask
+mx::array metal_nca_step_pop_unpacked(
+    const mx::array& grid,
+    const mx::array& W1,
+    const mx::array& b1,
+    const mx::array& W2,
+    const mx::array& b2,
+    const NcaConfig& cfg,
+    uint32_t seed32) {
+  static const auto perceive_kernel = mx::fast::metal_kernel(
+      "mane_nca_perceive_pop_v2",
+      {"grid", "meta", "fparams"},
+      {"perc", "flags"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint P = uint(meta[0]), H = uint(meta[1]), W = uint(meta[2]), C = uint(meta[3]);
+        int alpha_ch = meta[4], use_lap = meta[5], wrap_b = meta[6];
+        uint seed = uint(meta[7]);
+        uint total = P * H * W;
+        if (tid >= total) return;
+
+        uint hw = H * W;
+        uint p = tid / hw;
+        uint rem = tid - p * hw;
+        uint y = rem / W;
+        uint x = rem - y * W;
+        float fire_rate = fparams[0];
+        float alive_th = fparams[1];
+
+        uint perc_dim = (use_lap != 0 ? 4u : 3u) * C;
+        device const float* gbase = grid + p * hw * C;
+        device float* pout = perc + tid * perc_dim;
+
         bool pre_alive = true;
         if (alpha_ch >= 0 && alive_th > 0.0f) {
           float max_a = 0.0f;
@@ -177,11 +229,11 @@ mx::array metal_nca_step_pop(
         }
 
         if (!pre_alive) {
-          for (uint c = 0; c < C; ++c) obase[c] = 0.0f;
+          flags[tid] = 0;  // dead
+          for (uint k = 0; k < perc_dim; ++k) pout[k] = 0.0f;
           return;
         }
 
-        // Stochastic fire mask (exact bit-for-bit match with CPU hash)
         bool fire = true;
         if (fire_rate < 0.999999f) {
           uint h = seed ^ (tid * 0x9e3779b9u);
@@ -191,23 +243,19 @@ mx::array metal_nca_step_pop(
           float u = float(h >> 8) * (1.0f / 16777216.0f);
           fire = (u < fire_rate);
         }
-
-        device const float* cur = gbase + (y * W + x) * C;
         if (!fire) {
-          for (uint c = 0; c < C; ++c) obase[c] = cur[c];
+          flags[tid] = 1;  // alive but did not fire -> copy cur
+          for (uint k = 0; k < perc_dim; ++k) pout[k] = 0.0f;
           return;
         }
 
-        // Compute 3x3 Sobel (+ optional Laplacian) perception into compact local arrays
-        float p_id[MAX_C];
-        float p_gx[MAX_C];
-        float p_gy[MAX_C];
-        float p_lap[MAX_C];
+        flags[tid] = 2;  // alive & fired
+        device const float* cur = gbase + (y * W + x) * C;
         for (uint c = 0; c < C; ++c) {
-          p_id[c] = cur[c];
-          p_gx[c] = 0.0f;
-          p_gy[c] = 0.0f;
-          p_lap[c] = 0.0f;
+          pout[c] = cur[c];
+          pout[C + c] = 0.0f;
+          pout[2 * C + c] = 0.0f;
+          if (use_lap != 0) pout[3 * C + c] = 0.0f;
         }
 
         const float kx[9] = {-1.0f, 0.0f, 1.0f, -2.0f, 0.0f, 2.0f, -1.0f, 0.0f, 1.0f};
@@ -230,70 +278,103 @@ mx::array metal_nca_step_pop(
             float wl = kl[ki] * 0.0625f;
             for (uint c = 0; c < C; ++c) {
               float v = nb[c];
-              p_gx[c] += wx * v;
-              p_gy[c] += wy * v;
-              if (use_lap != 0) p_lap[c] += wl * v;
+              pout[C + c] += wx * v;
+              pout[2 * C + c] += wy * v;
+              if (use_lap != 0) pout[3 * C + c] += wl * v;
             }
           }
-        }
-
-        // Fused 2-layer ReLU MLP: perc_dim -> HID -> C (zero hidden buffer spill!)
-        uint perc_dim = (use_lap != 0 ? 4u : 3u) * C;
-        device const float* W1 = params + p * stride;
-        device const float* b1 = W1 + perc_dim * HID;
-        device const float* W2 = b1 + HID;
-        device const float* b2 = W2 + HID * C;
-
-        float dx_out[MAX_C];
-        for (uint c = 0; c < C; ++c) dx_out[c] = b2[c];
-
-        for (uint h = 0; h < HID; ++h) {
-          float acc = b1[h];
-          for (uint c = 0; c < C; ++c) {
-            acc += p_id[c] * W1[c * HID + h];
-            acc += p_gx[c] * W1[(C + c) * HID + h];
-            acc += p_gy[c] * W1[(2 * C + c) * HID + h];
-            if (use_lap != 0) acc += p_lap[c] * W1[(3 * C + c) * HID + h];
-          }
-          if (acc > 0.0f) {
-            device const float* w2_row = W2 + h * C;
-            for (uint c = 0; c < C; ++c) {
-              dx_out[c] += acc * w2_row[c];
-            }
-          }
-        }
-
-        for (uint c = 0; c < C; ++c) {
-          obase[c] = metal::clamp(p_id[c] + step_sz * dx_out[c], -clamp_v, clamp_v);
         }
       )");
 
+  static const auto apply_kernel = mx::fast::metal_kernel(
+      "mane_nca_apply_pop_v2",
+      {"grid", "dx", "flags", "meta", "fparams"},
+      {"grid_mid"},
+      R"(
+        uint tid = thread_position_in_grid.x;
+        uint total = uint(meta[0]);
+        uint C = uint(meta[1]);
+        if (tid >= total) return;
+
+        float step_sz = fparams[0];
+        float clamp_v = fparams[1];
+        int fl = flags[tid];
+        device const float* cur = grid + tid * C;
+        device const float* del = dx + tid * C;
+        device float* dst = grid_mid + tid * C;
+
+        if (fl == 0) {
+          for (uint c = 0; c < C; ++c) dst[c] = 0.0f;
+        } else if (fl == 1) {
+          for (uint c = 0; c < C; ++c) dst[c] = cur[c];
+        } else {
+          for (uint c = 0; c < C; ++c) {
+            dst[c] = metal::clamp(cur[c] + step_sz * del[c], -clamp_v, clamp_v);
+          }
+        }
+      )");
+
+  int P = grid.shape(0), H = grid.shape(1), W = grid.shape(2), C = cfg.channels;
+  int hw = H * W;
+  int perc_dim = (cfg.use_laplacian ? 4 : 3) * C;
   int total = kernels::checked_total_threads(P, H, W, "nca_step");
-  int c_bucket = pick_c_bucket(C);
-  auto meta = mx::array(
-      {P, H, W, C, hid, stride, cfg.alpha_channel, cfg.use_laplacian ? 1 : 0,
+  int tg = kernels::pick_threadgroup_x(total);
+
+  auto p_meta = mx::array(
+      {P, H, W, C, cfg.alpha_channel, cfg.use_laplacian ? 1 : 0,
        cfg.wrap_boundary ? 1 : 0, static_cast<int32_t>(seed32)},
       mx::int32);
-  auto fparams = mx::array({cfg.fire_rate, cfg.alive_threshold, cfg.step_size, cfg.state_clamp}, mx::float32);
-  int tg = kernels::pick_threadgroup_x(total);
-  auto mid = step_kernel(
-      {grid, params, meta, fparams},
+  auto p_fparams = mx::array({cfg.fire_rate, cfg.alive_threshold}, mx::float32);
+  auto p_outs = perceive_kernel(
+      {grid, p_meta, p_fparams},
+      {{P, hw, perc_dim}, {total}},
+      {mx::float32, mx::int32},
+      {total, 1, 1},
+      {tg, 1, 1},
+      {},
+      std::nullopt,
+      false,
+      mx::default_device());
+
+  // Hardware simdgroup_matrix batched MLP: (P, H*W, perc_dim) -> (P, H*W, HID) -> (P, H*W, C)
+  auto h = mx::maximum(mx::array(0.0f, mx::float32), mx::matmul(p_outs[0], W1) + b1);
+  auto dx = mx::matmul(h, W2) + b2;
+
+  auto a_meta = mx::array({total, C}, mx::int32);
+  auto a_fparams = mx::array({cfg.step_size, cfg.state_clamp}, mx::float32);
+  auto mid = apply_kernel(
+      {grid, dx, p_outs[1], a_meta, a_fparams},
       {{P, H, W, C}},
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},
-      {{"MAX_C", c_bucket}},
+      {},
       std::nullopt,
       false,
       mx::default_device())[0];
 
-  // Stage 2: post-step alive masking (canonical Mordvintsev et al. 2020)
   if (cfg.alpha_channel >= 0 && cfg.alpha_channel < C && cfg.alive_threshold > 0.0f) {
-    auto alpha = mx::slice(mid, {0, 0, 0, cfg.alpha_channel}, {P, H, W, cfg.alpha_channel + 1});
-    auto post_alive = mx::greater(maxpool3x3_alive(alpha, cfg.wrap_boundary), mx::array(cfg.alive_threshold, mx::float32));
-    return mid * mx::astype(post_alive, mx::float32);
+    return metal_nca_post_alive(mid, cfg.alpha_channel, cfg.alive_threshold, cfg.wrap_boundary);
   }
   return mid;
+}
+
+mx::array metal_nca_step_pop(
+    const mx::array& grid,
+    const mx::array& params,
+    const NcaConfig& cfg,
+    uint32_t seed32) {
+  int P = grid.shape(0), C = cfg.channels, hid = cfg.hidden_dim;
+  int perc_dim = (cfg.use_laplacian ? 4 : 3) * C;
+  int off = 0;
+  auto W1 = mx::reshape(mx::slice(params, {0, off}, {P, off + perc_dim * hid}), {P, perc_dim, hid});
+  off += perc_dim * hid;
+  auto b1 = mx::reshape(mx::slice(params, {0, off}, {P, off + hid}), {P, 1, hid});
+  off += hid;
+  auto W2 = mx::reshape(mx::slice(params, {0, off}, {P, off + hid * C}), {P, hid, C});
+  off += hid * C;
+  auto b2 = mx::reshape(mx::slice(params, {0, off}, {P, off + C}), {P, 1, C});
+  return metal_nca_step_pop_unpacked(grid, W1, b1, W2, b2, cfg, seed32);
 }
 
 mx::array cpu_nca_step_pop(
@@ -619,10 +700,28 @@ mx::array nca_rollout(
   auto p_cont = mx::contiguous(mx::astype(params, mx::float32));
   uint32_t base_seed = key_to_seed32(rng_key, 0x2468ace0u);
   bool gpu = kernels::is_gpu_active();
+  if (gpu) {
+    // Unpack W1/b1/W2/b2 ONCE outside the rollout loop!
+    int P = cur.shape(0), C = config.channels, hid = config.hidden_dim;
+    int perc_dim = (config.use_laplacian ? 4 : 3) * C;
+    int off = 0;
+    auto W1 = mx::reshape(mx::slice(p_cont, {0, off}, {P, off + perc_dim * hid}), {P, perc_dim, hid});
+    off += perc_dim * hid;
+    auto b1 = mx::reshape(mx::slice(p_cont, {0, off}, {P, off + hid}), {P, 1, hid});
+    off += hid;
+    auto W2 = mx::reshape(mx::slice(p_cont, {0, off}, {P, off + hid * C}), {P, hid, C});
+    off += hid * C;
+    auto b2 = mx::reshape(mx::slice(p_cont, {0, off}, {P, off + C}), {P, 1, C});
+    cur = mx::contiguous(cur);
+    for (int t = 0; t < steps; ++t) {
+      uint32_t step_seed = base_seed ^ (static_cast<uint32_t>(t + 1) * 0x9e3779b9u);
+      cur = metal_nca_step_pop_unpacked(cur, W1, b1, W2, b2, config, step_seed);
+    }
+    return cur;
+  }
   for (int t = 0; t < steps; ++t) {
     uint32_t step_seed = base_seed ^ (static_cast<uint32_t>(t + 1) * 0x9e3779b9u);
-    cur = gpu ? metal_nca_step_pop(mx::contiguous(cur), p_cont, config, step_seed)
-              : cpu_nca_step_pop(cur, p_cont, config, step_seed);
+    cur = cpu_nca_step_pop(cur, p_cont, config, step_seed);
   }
   return cur;
 }

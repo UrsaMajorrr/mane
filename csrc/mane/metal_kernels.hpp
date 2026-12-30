@@ -816,7 +816,9 @@ inline mx::array fused_neat_forward(
 
 // ============================================================================
 // Single-dispatch fused Metal CartPole rollout for variable-topology NEAT DAGs:
-//   Templated on MAX_N (16/32/64/128) for register-resident activations!
+//   Stores per-thread activations in on-chip threadgroup SRAM (eliminating
+//   dynamically indexed device-memory register spills for larger ES-HyperNEAT
+//   and NEAT graphs up to 128 nodes!).
 // ============================================================================
 inline mx::array fused_neat_cartpole_rollout(
     const mx::array& node_bias,
@@ -833,11 +835,12 @@ inline mx::array fused_neat_cartpole_rollout(
     int max_conns,
     int max_steps) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_fused_neat_cartpole_rollout_t",
+      "mane_fused_neat_cartpole_rollout_tg",
       {"node_bias", "node_act", "node_count", "edge_start", "edge_end", "edge_src", "edge_weight", "init_obs", "meta"},
       {"ep_returns"},
       R"(
         uint tid = thread_position_in_grid.x;
+        uint ltid = thread_position_in_threadgroup.x;
         uint P = uint(meta[0]);
         uint E = uint(meta[1]);
         uint max_n = uint(meta[2]);
@@ -858,7 +861,10 @@ inline mx::array fused_neat_cartpole_rollout(
         float theta_dot = init_obs[obs_base + 3];
         float ret = 0.0f;
 
-        float act[MAX_N];
+        // On-chip threadgroup SRAM padded to (MAX_N + 1) to eliminate 32-way bank conflicts!
+        constexpr uint ACT_STRIDE = MAX_N + 1;
+        threadgroup float tg_act[TG_MAX * ACT_STRIDE];
+        threadgroup float* act = tg_act + ltid * ACT_STRIDE;
 
         const float gravity = 9.8f;
         const float masspole = 0.1f;
@@ -869,10 +875,19 @@ inline mx::array fused_neat_cartpole_rollout(
         const float x_threshold = 2.4f;
         const float theta_threshold = 0.20943951023931953f;
 
+        // Detect common uniform-tanh hidden activation fast path once per episode
+        bool all_hid_tanh = (n_total > 6);
+        for (uint n = 4; all_hid_tanh && n < out_start; ++n) {
+          if (node_act[n_base + n] != 1) all_hid_tanh = false;
+        }
+        int out_ak0 = node_act[n_base + out_start];
+        int out_ak1 = node_act[n_base + out_start + 1];
+        bool fast_out = (out_ak0 <= 3 && out_ak1 <= 3);
+
         for (int t = 0; t < max_steps; ++t) {
           float logit0, logit1;
-          if (n_total == 6 && node_act[n_base + 4] <= 3 && node_act[n_base + 5] <= 3) {
-            // Register-only fast path for minimal 0-hidden-node topology (4 -> 2) with standard activations
+          if (n_total == 6 && fast_out) {
+            // Register-only fast path for minimal 0-hidden-node topology (4 -> 2)
             float s0 = node_bias[n_base + 4];
             for (int e = edge_start[n_base + 4]; e < edge_end[n_base + 4]; ++e) {
               int src = edge_src[e_base + e];
@@ -885,14 +900,41 @@ inline mx::array fused_neat_cartpole_rollout(
               float xv = (src == 0) ? x : (src == 1) ? x_dot : (src == 2) ? theta : theta_dot;
               s1 += edge_weight[e_base + e] * xv;
             }
-            int ak0 = node_act[n_base + 4];
-            int ak1 = node_act[n_base + 5];
-            logit0 = (ak0 == 1) ? metal::fast::tanh(s0)
-                   : (ak0 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s0)))
-                   : (ak0 == 3) ? (s0 > 0.0f ? s0 : 0.0f) : s0;
-            logit1 = (ak1 == 1) ? metal::fast::tanh(s1)
-                   : (ak1 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s1)))
-                   : (ak1 == 3) ? (s1 > 0.0f ? s1 : 0.0f) : s1;
+            logit0 = (out_ak0 == 1) ? metal::fast::tanh(s0)
+                   : (out_ak0 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s0)))
+                   : (out_ak0 == 3) ? (s0 > 0.0f ? s0 : 0.0f) : s0;
+            logit1 = (out_ak1 == 1) ? metal::fast::tanh(s1)
+                   : (out_ak1 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s1)))
+                   : (out_ak1 == 3) ? (s1 > 0.0f ? s1 : 0.0f) : s1;
+          } else if (all_hid_tanh && fast_out) {
+            // Zero-branch hidden-layer fast path for classic NEAT & ES-HyperNEAT (tanh hidden)
+            act[0] = x;
+            act[1] = x_dot;
+            act[2] = theta;
+            act[3] = theta_dot;
+            for (uint n = 4; n < out_start; ++n) {
+              float sum = node_bias[n_base + n];
+              int e0 = edge_start[n_base + n];
+              int e1 = edge_end[n_base + n];
+              for (int e = e0; e < e1; ++e) {
+                sum += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+              }
+              act[n] = metal::fast::tanh(sum);
+            }
+            float s0 = node_bias[n_base + out_start];
+            for (int e = edge_start[n_base + out_start]; e < edge_end[n_base + out_start]; ++e) {
+              s0 += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+            }
+            float s1 = node_bias[n_base + out_start + 1];
+            for (int e = edge_start[n_base + out_start + 1]; e < edge_end[n_base + out_start + 1]; ++e) {
+              s1 += edge_weight[e_base + e] * act[edge_src[e_base + e]];
+            }
+            logit0 = (out_ak0 == 1) ? metal::fast::tanh(s0)
+                   : (out_ak0 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s0)))
+                   : (out_ak0 == 3) ? (s0 > 0.0f ? s0 : 0.0f) : s0;
+            logit1 = (out_ak1 == 1) ? metal::fast::tanh(s1)
+                   : (out_ak1 == 2) ? (1.0f / (1.0f + metal::fast::exp(-4.9f * s1)))
+                   : (out_ak1 == 3) ? (s1 > 0.0f ? s1 : 0.0f) : s1;
           } else {
             act[0] = x;
             act[1] = x_dot;
@@ -961,15 +1003,17 @@ inline mx::array fused_neat_cartpole_rollout(
 
   int total = checked_total_threads(popsize, num_episodes, 1, "fused_neat_cartpole_rollout");
   int bucket = pick_neat_max_n_bucket(max_nodes);
+  // Use 32-thread (1 SIMDgroup) TGs for MAX_N >= 64 to maximize GPU core occupancy & keep SRAM <= 16 KB
+  int tg_max = (bucket <= 16) ? 64 : (bucket <= 32) ? 64 : 32;
+  int tg = std::max(1, std::min(tg_max, total));
   auto meta = mx::array({popsize, num_episodes, max_nodes, max_conns, max_steps}, mx::int32);
-  int tg = pick_threadgroup_x(total);
   return kernel(
       {node_bias, node_act, node_count, edge_start, edge_end, edge_src, edge_weight, init_obs, meta},
       {{popsize, num_episodes}},
       {mx::float32},
       {total, 1, 1},
       {tg, 1, 1},
-      {{"MAX_N", bucket}},
+      {{"MAX_N", bucket}, {"TG_MAX", tg_max}},
       std::nullopt,
       false,
       mx::default_device())[0];

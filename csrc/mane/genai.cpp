@@ -73,23 +73,22 @@ mx::array merge_slerp(
   mx::array b = mx::astype(w_b, mx::float32);
   float tc = clampf(t, 0.0f, 1.0f);
 
+  // Pure lazy on-device SLERP with collinear fallback (zero host syncs!)
   mx::array af = mx::reshape(a, {-1});
   mx::array bf = mx::reshape(b, {-1});
-  mx::array na = mx::sqrt(mx::sum(af * af) + 1e-12f);
-  mx::array nb = mx::sqrt(mx::sum(bf * bf) + 1e-12f);
+  mx::array na = mx::sqrt(mx::sum(af * af) + mx::array(1e-12f, mx::float32));
+  mx::array nb = mx::sqrt(mx::sum(bf * bf) + mx::array(1e-12f, mx::float32));
   mx::array dot = mx::sum((af / na) * (bf / nb));
-  mx::eval(dot);
-  float d = clampf(dot.item<float>(), -1.0f, 1.0f);
 
-  // Nearly collinear fallback -> smooth linear interpolation
-  if (std::fabs(d) > 0.9995f) {
-    return (1.0f - tc) * a + tc * b;
-  }
-  float omega = std::acos(d);
-  float sin_o = std::sin(omega);
-  float s0 = std::sin((1.0f - tc) * omega) / sin_o;
-  float s1 = std::sin(tc * omega) / sin_o;
-  return s0 * a + s1 * b;
+  mx::array d_safe = mx::clip(dot, mx::array(-0.9995f, mx::float32), mx::array(0.9995f, mx::float32));
+  mx::array omega = mx::arccos(d_safe);
+  mx::array sin_o = mx::sin(omega);
+  mx::array s0 = mx::sin(mx::array(1.0f - tc, mx::float32) * omega) / sin_o;
+  mx::array s1 = mx::sin(mx::array(tc, mx::float32) * omega) / sin_o;
+
+  mx::array slerp_out = s0 * a + s1 * b;
+  mx::array lerp_out = mx::array(1.0f - tc, mx::float32) * a + mx::array(tc, mx::float32) * b;
+  return mx::where(mx::abs(dot) > mx::array(0.9995f, mx::float32), lerp_out, slerp_out);
 }
 
 mx::array merge_ties(
@@ -101,63 +100,48 @@ mx::array merge_ties(
   mx::array b = mx::astype(base, mx::float32);
   mx::array m = mx::astype(models, mx::float32);
   mx::array w = mx::reshape(mx::astype(weights, mx::float32), {-1});
-  mx::array d = mx::reshape(mx::astype(densities, mx::float32), {-1});
+  mx::array d = mx::contiguous(mx::reshape(mx::astype(densities, mx::float32), {-1}));
 
   const int K = m.shape(0);
   const int N = static_cast<int>(b.size());
+  if (N == 0) return b;
+
   mx::array b_flat = mx::reshape(b, {1, N});
   mx::array m_flat = mx::reshape(m, {K, N});
   mx::array deltas = m_flat - b_flat;  // (K, N)
-  mx::eval(deltas, w, d);
 
-  const float* del_ptr = deltas.data<float>();
-  const float* w_ptr = w.data<float>();
+  // Only read the tiny K-element densities vector; keep all (K, N) trimming & sign election on GPU!
+  mx::eval(d);
   const float* d_ptr = d.data<float>();
 
-  // Step 1: Trim each task vector k to top `densities[k]` fraction by |delta|
-  std::vector<float> trimmed(static_cast<size_t>(K) * N, 0.0f);
-  std::vector<float> abs_buf(N);
+  std::vector<mx::array> trimmed_rows;
+  trimmed_rows.reserve(static_cast<size_t>(K));
   for (int k = 0; k < K; ++k) {
+    mx::array row = mx::slice(deltas, {k, 0}, {k + 1, N});  // (1, N)
     float dens = clampf(d_ptr[k], 0.01f, 1.0f);
-    const float* row = del_ptr + static_cast<size_t>(k) * N;
-    float* out_row = trimmed.data() + static_cast<size_t>(k) * N;
     if (dens >= 0.999f) {
-      std::copy(row, row + N, out_row);
+      trimmed_rows.push_back(std::move(row));
       continue;
     }
-    for (int i = 0; i < N; ++i) abs_buf[i] = std::fabs(row[i]);
-    int keep_idx = std::max(0, std::min(N - 1, static_cast<int>(std::floor((1.0f - dens) * N))));
-    std::nth_element(abs_buf.begin(), abs_buf.begin() + keep_idx, abs_buf.end());
-    float thresh = abs_buf[keep_idx];
-    for (int i = 0; i < N; ++i) {
-      if (std::fabs(row[i]) >= thresh) out_row[i] = row[i];
-    }
+    int keep_idx = std::max(0, std::min(N - 1, static_cast<int>(std::floor((1.0f - dens) * static_cast<float>(N)))));
+    mx::array abs_r = mx::abs(row);
+    mx::array part = mx::partition(abs_r, keep_idx, 1);
+    mx::array thresh = mx::slice(part, {0, keep_idx}, {1, keep_idx + 1});
+    trimmed_rows.push_back(mx::where(abs_r >= thresh, row, mx::array(0.0f, mx::float32)));
   }
 
-  // Step 2 & 3: Elect majority weighted sign & Disjoint Merge
-  std::vector<float> merged_delta(N, 0.0f);
-  for (int i = 0; i < N; ++i) {
-    float agg = 0.0f;
-    for (int k = 0; k < K; ++k) {
-      agg += w_ptr[k] * trimmed[static_cast<size_t>(k) * N + i];
-    }
-    float elected = (agg >= 0.0f) ? 1.0f : -1.0f;
-    float num = 0.0f;
-    int agree_cnt = 0;
-    for (int k = 0; k < K; ++k) {
-      float v = trimmed[static_cast<size_t>(k) * N + i];
-      if (v != 0.0f && ((v > 0.0f && elected > 0.0f) || (v < 0.0f && elected < 0.0f))) {
-        num += w_ptr[k] * v;
-        ++agree_cnt;
-      }
-    }
-    if (agree_cnt > 0) {
-      merged_delta[i] = global_scale * (num / static_cast<float>(agree_cnt));
-    }
-  }
-
-  mx::array md(merged_delta.data(), b.shape(), mx::float32);
-  return b + md;
+  mx::array trimmed = (K == 1) ? trimmed_rows[0] : mx::concatenate(trimmed_rows, 0);  // (K, N)
+  mx::array w_col = mx::reshape(w, {K, 1});
+  mx::array agg = mx::sum(w_col * trimmed, 0, /*keepdims=*/true);  // (1, N)
+  mx::array elected = mx::where(agg >= mx::array(0.0f, mx::float32), mx::array(1.0f, mx::float32), mx::array(-1.0f, mx::float32));
+  mx::array agree = mx::astype((trimmed * elected) > mx::array(0.0f, mx::float32), mx::float32);
+  mx::array num = mx::sum(w_col * trimmed * agree, 0);
+  mx::array cnt = mx::sum(agree, 0);
+  mx::array merged_delta = mx::where(
+      cnt > mx::array(0.5f, mx::float32),
+      (mx::array(global_scale, mx::float32) * num) / mx::maximum(cnt, mx::array(1.0f, mx::float32)),
+      mx::array(0.0f, mx::float32));
+  return b + mx::reshape(merged_delta, b.shape());
 }
 
 mx::array merge_dare_ties(

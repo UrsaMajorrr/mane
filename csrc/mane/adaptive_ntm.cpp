@@ -5,6 +5,7 @@
 #include <queue>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -16,33 +17,245 @@ namespace mane {
 
 namespace {
 
-mx::array eval_cppn_queries(const NeatGenome& cppn, const mx::array& queries) {
-  NeatConfig cfg;
-  int max_in = 0, max_out = 0;
-  for (const auto& n : cppn.nodes) {
-    if (n.type == NeatNodeType::Input) ++max_in;
-    else if (n.type == NeatNodeType::Output) ++max_out;
+inline float apply_adaptive_cppn_act(float x, NeatActivation act) {
+  constexpr float kPi = 3.14159265358979323846f;
+  switch (act) {
+    case NeatActivation::Identity:
+      return x;
+    case NeatActivation::Tanh:
+      return std::tanh(x);
+    case NeatActivation::Sigmoid:
+      return 1.0f / (1.0f + std::exp(-4.9f * x));
+    case NeatActivation::ReLU:
+      return x > 0.0f ? x : 0.0f;
+    case NeatActivation::Sin:
+      return std::sin(kPi * x);
+    case NeatActivation::Gaussian:
+      return std::exp(-x * x);
+    case NeatActivation::Abs:
+      return std::abs(x);
+    case NeatActivation::Cos:
+      return std::cos(kPi * x);
+    case NeatActivation::Square: {
+      float sq = x * x;
+      return sq > 16.0f ? 16.0f : sq;
+    }
+    case NeatActivation::Step:
+      return x > 0.0f ? 1.0f : -1.0f;
+    case NeatActivation::Hat:
+      return std::max(0.0f, 1.0f - std::abs(x));
   }
-  cfg.num_inputs = max_in;
-  cfg.num_outputs = max_out;
-  cfg.max_nodes = std::max(64, static_cast<int>(cppn.nodes.size()) + 4);
-  cfg.max_conns = std::max(256, static_cast<int>(cppn.connections.size()) + 4);
-  NeatBatch batch = neat_compile_batch({cppn}, cfg);
-  mx::array out = neat_forward(batch, queries);
-  return mx::squeeze(out, 0);  // (Q, num_outputs)
+  return x;
 }
 
-} // namespace
+// Pure-CPU multi-output CSR evaluator for Adaptive ES-HyperNEAT CPPNs.
+// Eliminates 2x per-genome tiny Metal kernel dispatches + GPU syncs!
+struct FastMultiCppn {
+  int num_inputs = 0;
+  int num_outputs = 0;
+  int n_total = 0;
+  float node_bias[128];
+  NeatActivation node_act[128];
+  int edge_start[128];
+  int edge_end[128];
+  std::vector<int> edge_src;
+  std::vector<float> edge_weight;
 
-AdaptiveESSubstrate adaptive_es_develop_genome(
+  void compile(const NeatGenome& g) {
+    struct NodeRef {
+      int32_t id;
+      const NeatNodeGene* ptr;
+    };
+    int num_nodes = std::min(128, static_cast<int>(g.nodes.size()));
+    NodeRef sorted[128];
+    for (int i = 0; i < num_nodes; ++i) {
+      sorted[i] = NodeRef{g.nodes[static_cast<size_t>(i)].id, &g.nodes[static_cast<size_t>(i)]};
+    }
+    std::sort(sorted, sorted + num_nodes, [](const NodeRef& a, const NodeRef& b) {
+      return a.id < b.id;
+    });
+    auto find_slot = [&](int32_t id) -> int {
+      int lo = 0, hi = num_nodes - 1;
+      while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (sorted[mid].id == id) return mid;
+        if (sorted[mid].id < id) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      return -1;
+    };
+
+    int in_slots[128], hid_slots[128], out_slots[128];
+    int n_in = 0, n_hid = 0, n_out = 0;
+    int hid_idx_of_slot[128];
+    int indeg[128];
+    uint8_t placed[128];
+    int local_of_slot[128];
+    for (int i = 0; i < num_nodes; ++i) {
+      hid_idx_of_slot[i] = -1;
+      local_of_slot[i] = -1;
+      auto t = sorted[i].ptr->type;
+      if (t == NeatNodeType::Input) {
+        in_slots[n_in++] = i;
+      } else if (t == NeatNodeType::Hidden) {
+        hid_idx_of_slot[i] = n_hid;
+        indeg[n_hid] = 0;
+        placed[n_hid] = 0;
+        hid_slots[n_hid++] = i;
+      } else {
+        out_slots[n_out++] = i;
+      }
+    }
+
+    if (n_hid > 1) {
+      for (const auto& c : g.connections) {
+        if (!c.enabled) continue;
+        int su = find_slot(c.in_node);
+        int sv = find_slot(c.out_node);
+        if (su >= 0 && sv >= 0 && hid_idx_of_slot[su] >= 0 && hid_idx_of_slot[sv] >= 0) {
+          indeg[hid_idx_of_slot[sv]]++;
+        }
+      }
+    }
+
+    int topo[128];
+    int topo_len = 0;
+    while (topo_len < n_hid) {
+      int pick = -1;
+      for (int h = 0; h < n_hid; ++h) {
+        if (!placed[h] && indeg[h] == 0) { pick = h; break; }
+      }
+      if (pick < 0) {
+        for (int h = 0; h < n_hid; ++h) {
+          if (!placed[h]) { pick = h; break; }
+        }
+      }
+      placed[pick] = 1;
+      topo[topo_len++] = pick;
+      int32_t u_id = sorted[hid_slots[pick]].id;
+      if (n_hid > 1) {
+        for (const auto& c : g.connections) {
+          if (!c.enabled || c.in_node != u_id) continue;
+          int sv = find_slot(c.out_node);
+          if (sv >= 0) {
+            int hv = hid_idx_of_slot[sv];
+            if (hv >= 0 && !placed[hv]) indeg[hv]--;
+          }
+        }
+      }
+    }
+
+    num_inputs = n_in;
+    num_outputs = n_out;
+    n_total = n_in + n_hid + n_out;
+    for (int i = 0; i < n_in; ++i) {
+      local_of_slot[in_slots[i]] = i;
+      node_bias[i] = 0.0f;
+      node_act[i] = NeatActivation::Identity;
+    }
+    for (int h = 0; h < n_hid; ++h) {
+      int slot = hid_slots[topo[h]];
+      int loc = n_in + h;
+      local_of_slot[slot] = loc;
+      node_bias[loc] = sorted[slot].ptr->bias;
+      node_act[loc] = sorted[slot].ptr->activation;
+    }
+    for (int o = 0; o < n_out; ++o) {
+      int slot = out_slots[o];
+      int loc = n_in + n_hid + o;
+      local_of_slot[slot] = loc;
+      node_bias[loc] = sorted[slot].ptr->bias;
+      node_act[loc] = sorted[slot].ptr->activation;
+    }
+
+    int deg[128] = {};
+    int write_pos[128] = {};
+    int total_e = 0;
+    for (const auto& c : g.connections) {
+      if (!c.enabled) continue;
+      int su = find_slot(c.in_node);
+      int sv = find_slot(c.out_node);
+      if (su < 0 || sv < 0) continue;
+      int ls = local_of_slot[su];
+      int ld = local_of_slot[sv];
+      if (ls >= 0 && ld >= n_in && ls < ld) {
+        deg[ld]++;
+        total_e++;
+      }
+    }
+    edge_src.resize(static_cast<size_t>(total_e));
+    edge_weight.resize(static_cast<size_t>(total_e));
+    int cursor = 0;
+    for (int n = 0; n < n_total; ++n) {
+      edge_start[n] = cursor;
+      write_pos[n] = cursor;
+      cursor += deg[n];
+      edge_end[n] = cursor;
+    }
+    for (const auto& c : g.connections) {
+      if (!c.enabled) continue;
+      int su = find_slot(c.in_node);
+      int sv = find_slot(c.out_node);
+      if (su < 0 || sv < 0) continue;
+      int ls = local_of_slot[su];
+      int ld = local_of_slot[sv];
+      if (ls >= 0 && ld >= n_in && ls < ld) {
+        int pos = write_pos[ld]++;
+        edge_src[static_cast<size_t>(pos)] = ls;
+        edge_weight[static_cast<size_t>(pos)] = c.weight;
+      }
+    }
+  }
+
+  inline void query_all(float x1, float y1, float x2, float y2, float* out_buf) const {
+    float act[128];
+    if (num_inputs >= 1) act[0] = x1;
+    if (num_inputs >= 2) act[1] = y1;
+    if (num_inputs >= 3) act[2] = x2;
+    if (num_inputs >= 4) act[3] = y2;
+    if (num_inputs >= 5) {
+      float dx = x2 - x1, dy = y2 - y1;
+      act[4] = std::sqrt(dx * dx + dy * dy);
+    }
+    for (int i = 5; i < num_inputs; ++i) act[i] = 0.0f;
+    for (int n = num_inputs; n < n_total; ++n) {
+      float sum = node_bias[n];
+      int e0 = edge_start[n];
+      int e1 = edge_end[n];
+      for (int e = e0; e < e1; ++e) {
+        sum += edge_weight[static_cast<size_t>(e)] * act[edge_src[static_cast<size_t>(e)]];
+      }
+      act[n] = apply_adaptive_cppn_act(sum, node_act[n]);
+    }
+    int out_start = n_total - num_outputs;
+    for (int o = 0; o < num_outputs; ++o) {
+      out_buf[o] = act[out_start + o];
+    }
+  }
+};
+
+std::vector<std::pair<float, float>> extract_adaptive_2d_coords(const mx::array& arr) {
+  auto c = mx::contiguous(mx::astype(arr, mx::float32));
+  mx::eval(c);
+  int n = c.shape(0);
+  const float* p = c.data<float>();
+  std::vector<std::pair<float, float>> pts;
+  pts.reserve(static_cast<size_t>(n));
+  for (int i = 0; i < n; ++i) {
+    pts.emplace_back(p[i * 2 + 0], p[i * 2 + 1]);
+  }
+  return pts;
+}
+
+AdaptiveESSubstrate adaptive_es_develop_genome_pts(
     const NeatGenome& cppn,
-    const mx::array& input_coords,
-    const mx::array& output_coords,
+    const std::vector<std::pair<float, float>>& in_pts,
+    const std::vector<std::pair<float, float>>& out_pts,
     const AdaptiveESConfig& config,
     bool record_quadtree) {
   // Step 1: Run standard ES-HyperNEAT quadtree discovery using CPPN output 0 (weight pattern)!
-  ESSubstratePhenotype base = es_hyperneat_develop_genome(
-      cppn, input_coords, output_coords, config.es, record_quadtree);
+  ESSubstratePhenotype base = es_hyperneat_develop_genome_pts(
+      cppn, in_pts, out_pts, config.es, record_quadtree);
 
   AdaptiveESSubstrate sub;
   sub.num_inputs = static_cast<int>(base.input_coords.size());
@@ -54,109 +267,91 @@ AdaptiveESSubstrate adaptive_es_develop_genome(
   const auto& nodes = base.genome.nodes;
   const int N = std::min(static_cast<int>(nodes.size()), config.max_nodes);
   std::unordered_map<int32_t, int> id_to_idx;
-  sub.node_coords.reserve(N);
-  sub.node_types.reserve(N);
+  sub.node_coords.reserve(static_cast<size_t>(N));
+  sub.node_types.reserve(static_cast<size_t>(N));
 
   int in_c = 0, hid_c = 0, out_c = 0;
   for (int i = 0; i < N; ++i) {
-    id_to_idx[nodes[i].id] = i;
-    if (nodes[i].type == NeatNodeType::Input) {
+    id_to_idx[nodes[static_cast<size_t>(i)].id] = i;
+    if (nodes[static_cast<size_t>(i)].type == NeatNodeType::Input) {
       sub.node_types.push_back(0);
       sub.node_coords.push_back(
-          (in_c < static_cast<int>(base.input_coords.size())) ? base.input_coords[in_c++] : std::make_pair(0.0f, -1.0f));
-    } else if (nodes[i].type == NeatNodeType::Hidden) {
+          (in_c < static_cast<int>(base.input_coords.size())) ? base.input_coords[static_cast<size_t>(in_c++)]
+                                                              : std::make_pair(0.0f, -1.0f));
+    } else if (nodes[static_cast<size_t>(i)].type == NeatNodeType::Hidden) {
       sub.node_types.push_back(1);
       sub.node_coords.push_back(
-          (hid_c < static_cast<int>(base.hidden_coords.size())) ? base.hidden_coords[hid_c++] : std::make_pair(0.0f, 0.0f));
+          (hid_c < static_cast<int>(base.hidden_coords.size())) ? base.hidden_coords[static_cast<size_t>(hid_c++)]
+                                                                : std::make_pair(0.0f, 0.0f));
     } else {
       sub.node_types.push_back(2);
       sub.node_coords.push_back(
-          (out_c < static_cast<int>(base.output_coords.size())) ? base.output_coords[out_c++] : std::make_pair(0.0f, 1.0f));
+          (out_c < static_cast<int>(base.output_coords.size())) ? base.output_coords[static_cast<size_t>(out_c++)]
+                                                                : std::make_pair(0.0f, 1.0f));
     }
   }
 
-  // Determine CPPN input/output dimensions
-  int cppn_in = 0, cppn_out = 0;
-  for (const auto& n : cppn.nodes) {
-    if (n.type == NeatNodeType::Input) ++cppn_in;
-    else if (n.type == NeatNodeType::Output) ++cppn_out;
-  }
-  const int q_dim = std::max(4, cppn_in);
+  FastMultiCppn fast_cppn;
+  fast_cppn.compile(cppn);
+  const int cppn_out = fast_cppn.num_outputs;
+  float out_buf[32];
 
-  // Step 2: Query CPPN for node biases & neuromodulatory type (output 6) at (0, 0, nx, ny, [d])
-  std::vector<float> node_q(static_cast<size_t>(N) * q_dim, 0.0f);
+  // Step 2: Query CPPN in registers for node biases & neuromodulatory type (output 6)
+  sub.node_bias.resize(static_cast<size_t>(N), 0.0f);
+  sub.node_is_mod.resize(static_cast<size_t>(N), 0);
   for (int i = 0; i < N; ++i) {
-    float nx = sub.node_coords[i].first;
-    float ny = sub.node_coords[i].second;
-    node_q[i * q_dim + 2] = nx;
-    node_q[i * q_dim + 3] = ny;
-    if (q_dim >= 5) node_q[i * q_dim + 4] = std::sqrt(nx * nx + ny * ny);
-  }
-  mx::array n_out = eval_cppn_queries(cppn, mx::array(node_q.data(), {N, q_dim}, mx::float32));
-  mx::eval(n_out);
-  const float* n_ptr = n_out.data<float>();
-
-  sub.node_bias.resize(N, 0.0f);
-  sub.node_is_mod.resize(N, 0);
-  for (int i = 0; i < N; ++i) {
-    if (sub.node_types[i] != 0) {
-      sub.node_bias[i] = std::tanh(n_ptr[i * cppn_out + 0]) * config.es.bias_scale;
+    if (sub.node_types[static_cast<size_t>(i)] == 0) continue;
+    float nx = sub.node_coords[static_cast<size_t>(i)].first;
+    float ny = sub.node_coords[static_cast<size_t>(i)].second;
+    fast_cppn.query_all(0.0f, 0.0f, nx, ny, out_buf);
+    if (cppn_out >= 1) {
+      sub.node_bias[static_cast<size_t>(i)] = std::tanh(out_buf[0]) * config.es.bias_scale;
     }
-    // Hidden neurons with CPPN output 6 > mod_threshold become neuromodulatory neurons!
-    if (sub.node_types[i] == 1 && cppn_out >= 7) {
-      if (n_ptr[i * cppn_out + 6] > config.mod_threshold) {
-        sub.node_is_mod[i] = 1;
+    if (sub.node_types[static_cast<size_t>(i)] == 1 && cppn_out >= 7) {
+      if (out_buf[6] > config.mod_threshold) {
+        sub.node_is_mod[static_cast<size_t>(i)] = 1;
       }
     }
   }
 
-  // Step 3: Collect enabled edges and query CPPN for (w0, A, B, C, D, eta) in ONE vectorized call!
-  std::vector<std::pair<int, int>> edge_pairs;
-  std::vector<float> base_w0;
+  // Step 3: Collect enabled edges and query CPPN in registers for (w0, A, B, C, D, eta)
+  sub.edges.reserve(std::min(base.genome.connections.size(), static_cast<size_t>(config.max_conns)));
   for (const auto& c : base.genome.connections) {
     if (!c.enabled) continue;
     auto iu = id_to_idx.find(c.in_node);
     auto iv = id_to_idx.find(c.out_node);
     if (iu == id_to_idx.end() || iv == id_to_idx.end()) continue;
-    if (static_cast<int>(edge_pairs.size()) >= config.max_conns) break;
-    edge_pairs.emplace_back(iu->second, iv->second);
-    base_w0.push_back(c.weight);
-  }
+    if (static_cast<int>(sub.edges.size()) >= config.max_conns) break;
 
-  const int E = static_cast<int>(edge_pairs.size());
-  if (E > 0) {
-    std::vector<float> eq(static_cast<size_t>(E) * q_dim, 0.0f);
-    for (int e = 0; e < E; ++e) {
-      auto [x1, y1] = sub.node_coords[edge_pairs[e].first];
-      auto [x2, y2] = sub.node_coords[edge_pairs[e].second];
-      eq[e * q_dim + 0] = x1;
-      eq[e * q_dim + 1] = y1;
-      eq[e * q_dim + 2] = x2;
-      eq[e * q_dim + 3] = y2;
-      if (q_dim >= 5) {
-        float dx = x2 - x1, dy = y2 - y1;
-        eq[e * q_dim + 4] = std::sqrt(dx * dx + dy * dy);
-      }
-    }
-    mx::array e_out = eval_cppn_queries(cppn, mx::array(eq.data(), {E, q_dim}, mx::float32));
-    mx::eval(e_out);
-    const float* e_ptr = e_out.data<float>();
+    auto [x1, y1] = sub.node_coords[static_cast<size_t>(iu->second)];
+    auto [x2, y2] = sub.node_coords[static_cast<size_t>(iv->second)];
+    fast_cppn.query_all(x1, y1, x2, y2, out_buf);
 
-    sub.edges.reserve(E);
-    for (int e = 0; e < E; ++e) {
-      AdaptiveESEdge ed;
-      ed.src = edge_pairs[e].first;
-      ed.dst = edge_pairs[e].second;
-      ed.w0 = std::max(-config.weight_clamp, std::min(config.weight_clamp, base_w0[e]));
-      ed.A = (cppn_out >= 2) ? (std::tanh(e_ptr[e * cppn_out + 1]) * config.abcd_scale) : 0.0f;
-      ed.B = (cppn_out >= 3) ? (std::tanh(e_ptr[e * cppn_out + 2]) * config.abcd_scale) : 0.0f;
-      ed.C = (cppn_out >= 4) ? (std::tanh(e_ptr[e * cppn_out + 3]) * config.abcd_scale) : 0.0f;
-      ed.D = (cppn_out >= 5) ? (std::tanh(e_ptr[e * cppn_out + 4]) * config.abcd_scale) : 0.0f;
-      ed.eta = (cppn_out >= 6) ? (std::tanh(e_ptr[e * cppn_out + 5]) * config.lr_scale) : 0.0f;
-      sub.edges.push_back(ed);
-    }
+    AdaptiveESEdge ed;
+    ed.src = iu->second;
+    ed.dst = iv->second;
+    ed.w0 = std::max(-config.weight_clamp, std::min(config.weight_clamp, c.weight));
+    ed.A = (cppn_out >= 2) ? (std::tanh(out_buf[1]) * config.abcd_scale) : 0.0f;
+    ed.B = (cppn_out >= 3) ? (std::tanh(out_buf[2]) * config.abcd_scale) : 0.0f;
+    ed.C = (cppn_out >= 4) ? (std::tanh(out_buf[3]) * config.abcd_scale) : 0.0f;
+    ed.D = (cppn_out >= 5) ? (std::tanh(out_buf[4]) * config.abcd_scale) : 0.0f;
+    ed.eta = (cppn_out >= 6) ? (std::tanh(out_buf[5]) * config.lr_scale) : 0.0f;
+    sub.edges.push_back(ed);
   }
   return sub;
+}
+
+} // namespace
+
+AdaptiveESSubstrate adaptive_es_develop_genome(
+    const NeatGenome& cppn,
+    const mx::array& input_coords,
+    const mx::array& output_coords,
+    const AdaptiveESConfig& config,
+    bool record_quadtree) {
+  auto in_pts = extract_adaptive_2d_coords(input_coords);
+  auto out_pts = extract_adaptive_2d_coords(output_coords);
+  return adaptive_es_develop_genome_pts(cppn, in_pts, out_pts, config, record_quadtree);
 }
 
 AdaptiveESBatch adaptive_es_develop_batch(
@@ -168,43 +363,48 @@ AdaptiveESBatch adaptive_es_develop_batch(
   const int MN = config.max_nodes;
   const int MC = config.max_conns;
 
+  // Extract coordinates ONCE for the entire batch (zero GPU syncs inside the loop!)
+  auto in_pts = extract_adaptive_2d_coords(input_coords);
+  auto out_pts = extract_adaptive_2d_coords(output_coords);
+  int n_in = static_cast<int>(in_pts.size());
+  int n_out = static_cast<int>(out_pts.size());
+
   std::vector<float> b_bias(static_cast<size_t>(P) * MN, 0.0f);
   std::vector<int32_t> b_mod(static_cast<size_t>(P) * MN, 0);
-  std::vector<int32_t> b_nc(P, 0);
+  std::vector<int32_t> b_nc(static_cast<size_t>(P), 0);
   std::vector<int32_t> b_es(static_cast<size_t>(P) * MN, 0);
   std::vector<int32_t> b_ee(static_cast<size_t>(P) * MN, 0);
   std::vector<int32_t> b_src(static_cast<size_t>(P) * MC, 0);
   std::vector<float> b_w0(static_cast<size_t>(P) * MC, 0.0f);
   std::vector<float> b_abcd(static_cast<size_t>(P) * MC * 5, 0.0f);
 
-  int n_in = input_coords.shape(0);
-  int n_out = output_coords.shape(0);
-
-  for (int p = 0; p < P; ++p) {
-    AdaptiveESSubstrate sub = adaptive_es_develop_genome(cppns[p], input_coords, output_coords, config, false);
+  auto develop_one = [&](int p) {
+    AdaptiveESSubstrate sub = adaptive_es_develop_genome_pts(
+        cppns[static_cast<size_t>(p)], in_pts, out_pts, config, false);
     const int N = std::min(static_cast<int>(sub.node_bias.size()), MN);
-    b_nc[p] = N;
+    b_nc[static_cast<size_t>(p)] = N;
     for (int i = 0; i < N; ++i) {
-      b_bias[p * MN + i] = sub.node_bias[i];
-      b_mod[p * MN + i] = sub.node_is_mod[i];
+      b_bias[static_cast<size_t>(p * MN + i)] = sub.node_bias[static_cast<size_t>(i)];
+      b_mod[static_cast<size_t>(p * MN + i)] = sub.node_is_mod[static_cast<size_t>(i)];
     }
 
     // Group edges by destination node in topological order (Inputs -> Hidden -> Outputs)
-    std::vector<std::vector<int>> incoming(N);
+    std::vector<std::vector<int>> incoming(static_cast<size_t>(N));
     for (int e = 0; e < static_cast<int>(sub.edges.size()); ++e) {
-      int u = sub.edges[e].src, v = sub.edges[e].dst;
-      if (u >= 0 && u < N && v >= 0 && v < N) incoming[v].push_back(e);
+      int u = sub.edges[static_cast<size_t>(e)].src;
+      int v = sub.edges[static_cast<size_t>(e)].dst;
+      if (u >= 0 && u < N && v >= 0 && v < N) incoming[static_cast<size_t>(v)].push_back(e);
     }
 
     int cursor = 0;
     for (int v = 0; v < N; ++v) {
-      b_es[p * MN + v] = cursor;
-      for (int e : incoming[v]) {
+      b_es[static_cast<size_t>(p * MN + v)] = cursor;
+      for (int e : incoming[static_cast<size_t>(v)]) {
         if (cursor >= MC) break;
-        const auto& ed = sub.edges[e];
-        b_src[p * MC + cursor] = ed.src;
-        b_w0[p * MC + cursor] = ed.w0;
-        size_t ab_off = (static_cast<size_t>(p) * MC + cursor) * 5;
+        const auto& ed = sub.edges[static_cast<size_t>(e)];
+        b_src[static_cast<size_t>(p * MC + cursor)] = ed.src;
+        b_w0[static_cast<size_t>(p * MC + cursor)] = ed.w0;
+        size_t ab_off = (static_cast<size_t>(p) * static_cast<size_t>(MC) + static_cast<size_t>(cursor)) * 5;
         b_abcd[ab_off + 0] = ed.A;
         b_abcd[ab_off + 1] = ed.B;
         b_abcd[ab_off + 2] = ed.C;
@@ -212,8 +412,27 @@ AdaptiveESBatch adaptive_es_develop_batch(
         b_abcd[ab_off + 4] = ed.eta;
         ++cursor;
       }
-      b_ee[p * MN + v] = cursor;
+      b_ee[static_cast<size_t>(p * MN + v)] = cursor;
     }
+  };
+
+  int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+  int num_threads = (P >= 8 && hw_threads > 1) ? std::min(P, hw_threads) : 1;
+  if (num_threads <= 1) {
+    for (int p = 0; p < P; ++p) develop_one(p);
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(num_threads));
+    int chunk = (P + num_threads - 1) / num_threads;
+    for (int t = 0; t < num_threads; ++t) {
+      int p0 = t * chunk;
+      int p1 = std::min(P, p0 + chunk);
+      if (p0 >= p1) break;
+      workers.emplace_back([&, p0, p1]() {
+        for (int p = p0; p < p1; ++p) develop_one(p);
+      });
+    }
+    for (auto& w : workers) w.join();
   }
 
   return AdaptiveESBatch{

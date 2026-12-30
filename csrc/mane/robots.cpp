@@ -1245,20 +1245,24 @@ mx::array metal_octopus_rollout_mlp(
   int stride = params.shape(1);
   int total = kernels::checked_total_threads(P, num_episodes, 1, "octopus_arm_rollout_mlp");
 
-  // Coalesced zero-spill fast path for 2-layer [2*N+4, H, N] MLPs (p = tid % P for 32-lane coalescing!)
+  // Coalesced register-unrolled fast path for 2-layer [2*N+4, H, N] MLPs:
+  //   - Templated on compile-time SEG_N so q/dq/b2/act_out stay in GPU registers (zero spills!)
+  //   - Single forward-kinematics pass per timestep (halves cos/sin calls)
+  //   - Hoisted inv_m and dq_scaled outside the H inner loop
   if (layer_sizes.size() == 3) {
     static const auto fast_kernel = mx::fast::metal_kernel(
-        "mane_octopus_arm_mlp2_coal",
+        "mane_octopus_arm_mlp2_coal_t",
         {"params_t", "targets", "meta"},
         {"ep_returns"},
         R"(
           uint tid = thread_position_in_grid.x;
-          uint P = uint(meta[0]), E = uint(meta[1]), N = uint(meta[2]), H = uint(meta[3]);
-          int max_steps = meta[4];
+          uint P = uint(meta[0]), E = uint(meta[1]), H = uint(meta[2]);
+          int max_steps = meta[3];
           if (tid >= P * E) return;
           uint p = tid % P;
           uint e = tid / P;
 
+          constexpr uint N = SEG_N;
           float tx = targets[e * 2 + 0];
           float ty = targets[e * 2 + 1];
           float seg_len = 1.0f / float(N);
@@ -1267,26 +1271,29 @@ mx::array metal_octopus_rollout_mlp(
           uint w2_off = b1_off + H;
           uint b2_off = w2_off + H * N;
 
-          float q[16];
-          float dq[16];
-          float b2[16];
+          float q[SEG_N];
+          float dq[SEG_N];
+          float b2[SEG_N];
+          float inv_m[SEG_N];
           for (uint i = 0; i < N; ++i) {
             q[i] = 0.0f;
             dq[i] = 0.0f;
             b2[i] = params_t[(b2_off + i) * P + p];
+            float m_eff = 0.25f + 0.75f * (1.0f - float(i) / float(N));
+            inv_m[i] = 1.0f / m_eff;
           }
 
+          // Initial tip pose at q = 0 is exactly (1.0, 0.0)
+          float px = 1.0f, py = 0.0f;
           float sum_dist = 0.0f, sum_u2 = 0.0f, hold_steps = 0.0f, final_dist = 0.0f;
 
           for (int t = 0; t < max_steps; ++t) {
-            float px = 0.0f, py = 0.0f, ang = 0.0f;
+            float act_out[SEG_N];
+            float dq_s[SEG_N];
             for (uint i = 0; i < N; ++i) {
-              ang += q[i];
-              px += seg_len * metal::fast::cos(ang);
-              py += seg_len * metal::fast::sin(ang);
+              act_out[i] = b2[i];
+              dq_s[i] = metal::clamp(dq[i] * 0.2f, -3.0f, 3.0f);
             }
-            float act_out[16];
-            for (uint i = 0; i < N; ++i) act_out[i] = b2[i];
 
             float dx_t = tx - px, dy_t = ty - py;
             for (uint j = 0; j < H; ++j) {
@@ -1297,7 +1304,7 @@ mx::array metal_octopus_rollout_mlp(
                         + dy_t * params_t[((2 * N + 3) * H + j) * P + p];
               for (uint i = 0; i < N; ++i) {
                 pre += q[i] * params_t[(i * H + j) * P + p];
-                pre += metal::clamp(dq[i] * 0.2f, -3.0f, 3.0f) * params_t[((N + i) * H + j) * P + p];
+                pre += dq_s[i] * params_t[((N + i) * H + j) * P + p];
               }
               float h = metal::fast::tanh(pre);
               uint w2b = w2_off + j * N;
@@ -1307,26 +1314,29 @@ mx::array metal_octopus_rollout_mlp(
             }
 
             float step_u2 = 0.0f;
+            float nx = 0.0f, ny = 0.0f, nang = 0.0f;
             for (uint i = 0; i < N; ++i) {
               float ui = metal::fast::tanh(act_out[i]);
               step_u2 += ui * ui;
-              float m_eff = 0.25f + 0.75f * (1.0f - float(i) / float(N));
-              float inv_m = 1.0f / m_eff;
               float torque = 4.5f * ui;
+              float im = inv_m[i];
+              float qi = q[i];
+              float dqi = dq[i];
               for (int sub = 0; sub < 2; ++sub) {
-                float ddq = (torque - 2.4f * dq[i] - 0.35f * q[i]) * inv_m;
-                dq[i] = metal::clamp(dq[i] + 0.025f * ddq, -12.0f, 12.0f);
-                q[i] += 0.025f * dq[i];
-                if (q[i] > 1.25f) { q[i] = 1.25f; if (dq[i] > 0.0f) dq[i] = 0.0f; }
-                if (q[i] < -1.25f) { q[i] = -1.25f; if (dq[i] < 0.0f) dq[i] = 0.0f; }
+                float ddq = (torque - 2.4f * dqi - 0.35f * qi) * im;
+                dqi = metal::clamp(dqi + 0.025f * ddq, -12.0f, 12.0f);
+                qi += 0.025f * dqi;
+                if (qi > 1.25f) { qi = 1.25f; if (dqi > 0.0f) dqi = 0.0f; }
+                if (qi < -1.25f) { qi = -1.25f; if (dqi < 0.0f) dqi = 0.0f; }
               }
-            }
-            float nx = 0.0f, ny = 0.0f, nang = 0.0f;
-            for (uint i = 0; i < N; ++i) {
-              nang += q[i];
+              q[i] = qi;
+              dq[i] = dqi;
+              nang += qi;
               nx += seg_len * metal::fast::cos(nang);
               ny += seg_len * metal::fast::sin(nang);
             }
+            px = nx;
+            py = ny;
             float d = metal::sqrt((tx - nx) * (tx - nx) + (ty - ny) * (ty - ny));
             sum_dist += d;
             sum_u2 += step_u2 / float(N);
@@ -1339,7 +1349,7 @@ mx::array metal_octopus_rollout_mlp(
 
     int H = layer_sizes[1];
     auto params_t = mx::contiguous(mx::transpose(mx::astype(params, mx::float32)));
-    auto meta = mx::array({P, num_episodes, num_segments, H, max_steps}, mx::int32);
+    auto meta = mx::array({P, num_episodes, H, max_steps}, mx::int32);
     int tg = kernels::pick_threadgroup_x(total);
     return fast_kernel(
         {params_t, targets, meta},
@@ -1347,7 +1357,7 @@ mx::array metal_octopus_rollout_mlp(
         {mx::float32},
         {total, 1, 1},
         {tg, 1, 1},
-        {},
+        {{"SEG_N", num_segments}},
         std::nullopt,
         false,
         mx::default_device())[0];

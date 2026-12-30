@@ -6,6 +6,7 @@
 #include <memory>
 #include <queue>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -246,7 +247,7 @@ struct FastCppn {
   }
 };
 
-// Arena-allocated adaptive quadtree node (zero per-node heap churn!)
+// Arena-allocated adaptive quadtree node (zero per-node heap churn + O(1) cached variance!)
 struct QuadNode {
   float cx = 0.0f;
   float cy = 0.0f;
@@ -254,43 +255,60 @@ struct QuadNode {
   float w = 0.0f;
   int depth = 0;
   int child[4] = {-1, -1, -1, -1};  // indices into QuadTree::nodes
+  int leaf_cnt = 1;
+  float leaf_mean = 0.0f;
+  float leaf_m2 = 0.0f;
 
   bool is_leaf() const { return child[0] < 0; }
 };
 
 struct QuadTree {
   std::vector<QuadNode> nodes;
+  std::vector<int> bfs_q;
 
   void reset() {
     nodes.clear();
-    nodes.reserve(256);
-    nodes.push_back(QuadNode{0.0f, 0.0f, 1.0f, 0.0f, 0, {-1, -1, -1, -1}});
+    if (nodes.capacity() < 256) nodes.reserve(256);
+    nodes.push_back(QuadNode{0.0f, 0.0f, 1.0f, 0.0f, 0, {-1, -1, -1, -1}, 1, 0.0f, 0.0f});
   }
 
-  void collect_leaf_weights(int idx, std::vector<float>& out) const {
+  inline float cached_variance(int idx) const {
     const auto& nd = nodes[static_cast<size_t>(idx)];
-    if (nd.is_leaf()) {
-      out.push_back(nd.w);
-      return;
-    }
-    for (int c = 0; c < 4; ++c) {
-      collect_leaf_weights(nd.child[c], out);
-    }
+    return (nd.leaf_cnt > 1) ? (nd.leaf_m2 / static_cast<float>(nd.leaf_cnt)) : 0.0f;
   }
 
-  float variance(int idx, std::vector<float>& scratch) const {
-    scratch.clear();
-    collect_leaf_weights(idx, scratch);
-    if (scratch.size() <= 1) return 0.0f;
-    float mean = 0.0f;
-    for (float v : scratch) mean += v;
-    mean /= static_cast<float>(scratch.size());
-    float var = 0.0f;
-    for (float v : scratch) {
-      float d = v - mean;
-      var += d * d;
+  // Exact bottom-up Chan/Welford variance aggregation across all subtrees in O(nodes)
+  void compute_subtree_variances() {
+    for (int i = static_cast<int>(nodes.size()) - 1; i >= 0; --i) {
+      auto& nd = nodes[static_cast<size_t>(i)];
+      if (nd.is_leaf()) {
+        nd.leaf_cnt = 1;
+        nd.leaf_mean = nd.w;
+        nd.leaf_m2 = 0.0f;
+        continue;
+      }
+      int cnt = 0;
+      float mean = 0.0f;
+      float m2 = 0.0f;
+      for (int c = 0; c < 4; ++c) {
+        const auto& ch = nodes[static_cast<size_t>(nd.child[c])];
+        if (cnt == 0) {
+          cnt = ch.leaf_cnt;
+          mean = ch.leaf_mean;
+          m2 = ch.leaf_m2;
+        } else {
+          int next_cnt = cnt + ch.leaf_cnt;
+          float delta = ch.leaf_mean - mean;
+          float frac = static_cast<float>(ch.leaf_cnt) / static_cast<float>(next_cnt);
+          mean += delta * frac;
+          m2 += ch.leaf_m2 + delta * delta * (static_cast<float>(cnt) * frac);
+          cnt = next_cnt;
+        }
+      }
+      nd.leaf_cnt = cnt;
+      nd.leaf_mean = mean;
+      nd.leaf_m2 = m2;
     }
-    return var / static_cast<float>(scratch.size());
   }
 
   void subdivide_and_init(
@@ -298,18 +316,17 @@ struct QuadTree {
       float ax,
       float ay,
       bool outgoing,
-      const ESHyperNeatConfig& cfg,
-      std::vector<float>& scratch) {
+      const ESHyperNeatConfig& cfg) {
     reset();
-    std::queue<int> q;
-    q.push(0);
+    bfs_q.clear();
+    bfs_q.push_back(0);
+    size_t q_head = 0;
 
     static constexpr float kOx[4] = {-0.5f, 0.5f, -0.5f, 0.5f};
     static constexpr float kOy[4] = {-0.5f, -0.5f, 0.5f, 0.5f};
 
-    while (!q.empty()) {
-      int cur = q.front();
-      q.pop();
+    while (q_head < bfs_q.size()) {
+      int cur = bfs_q[q_head++];
 
       float cx = nodes[static_cast<size_t>(cur)].cx;
       float cy = nodes[static_cast<size_t>(cur)].cy;
@@ -318,25 +335,37 @@ struct QuadTree {
 
       float child_hw = hw * 0.5f;
       int first_child = static_cast<int>(nodes.size());
+      float vals[4];
       for (int c = 0; c < 4; ++c) {
         float ncx = cx + kOx[c] * hw;
         float ncy = cy + kOy[c] * hw;
         float val = outgoing
                         ? cppn.query(ax, ay, ncx, ncy, cfg.include_distance)
                         : cppn.query(ncx, ncy, ax, ay, cfg.include_distance);
-        nodes.push_back(QuadNode{ncx, ncy, child_hw, val, depth + 1, {-1, -1, -1, -1}});
+        vals[c] = val;
+        nodes.push_back(QuadNode{ncx, ncy, child_hw, val, depth + 1, {-1, -1, -1, -1}, 1, val, 0.0f});
       }
       for (int c = 0; c < 4; ++c) {
         nodes[static_cast<size_t>(cur)].child[c] = first_child + c;
       }
 
-      if (depth + 1 < cfg.initial_depth ||
-          (depth + 1 < cfg.max_depth && variance(cur, scratch) > cfg.division_threshold)) {
+      bool need_sub = (depth + 1 < cfg.initial_depth);
+      if (!need_sub && depth + 1 < cfg.max_depth) {
+        // Variance of the 4 newly-created leaf children directly in registers (zero recursion!)
+        float mean4 = 0.25f * (vals[0] + vals[1] + vals[2] + vals[3]);
+        float var4 = 0.25f * ((vals[0] - mean4) * (vals[0] - mean4) +
+                              (vals[1] - mean4) * (vals[1] - mean4) +
+                              (vals[2] - mean4) * (vals[2] - mean4) +
+                              (vals[3] - mean4) * (vals[3] - mean4));
+        need_sub = (var4 > cfg.division_threshold);
+      }
+      if (need_sub) {
         for (int c = 0; c < 4; ++c) {
-          q.push(first_child + c);
+          bfs_q.push_back(first_child + c);
         }
       }
     }
+    compute_subtree_variances();
   }
 
   struct ExtractedLink {
@@ -352,7 +381,6 @@ struct QuadTree {
       float ay,
       bool outgoing,
       const ESHyperNeatConfig& cfg,
-      std::vector<float>& scratch,
       std::vector<ExtractedLink>& links,
       std::vector<ESQuadRect>* rects) const {
     const auto& nd = nodes[static_cast<size_t>(cur)];
@@ -362,29 +390,35 @@ struct QuadTree {
       int ch_idx = nd.child[c];
       const auto& ch = nodes[static_cast<size_t>(ch_idx)];
       if (ch.is_leaf() ||
-          (ch.depth >= cfg.initial_depth && variance(ch_idx, scratch) <= cfg.variance_threshold)) {
+          (ch.depth >= cfg.initial_depth && cached_variance(ch_idx) <= cfg.variance_threshold)) {
         if (rects) {
           rects->push_back(ESQuadRect{ch.cx, ch.cy, ch.half_w, ch.w, ch.depth});
         }
-        // Risi & Stanley (2012) band pruning: compare cell value against its 4 spatial neighbors
-        float step = ch.half_w * 2.0f;
-        auto qfn = [&](float tx, float ty) -> float {
-          return outgoing
-                     ? cppn.query(ax, ay, tx, ty, cfg.include_distance)
-                     : cppn.query(tx, ty, ax, ay, cfg.include_distance);
-        };
-        float d_left = std::abs(ch.w - qfn(ch.cx - step, ch.cy));
-        float d_right = std::abs(ch.w - qfn(ch.cx + step, ch.cy));
-        float d_down = std::abs(ch.w - qfn(ch.cx, ch.cy - step));
-        float d_up = std::abs(ch.w - qfn(ch.cx, ch.cy + step));
-        float band = std::max(std::min(d_left, d_right), std::min(d_down, d_up));
-
-        bool pass_band = (cfg.band_threshold <= 0.0f) ? true : (band >= cfg.band_threshold);
-        if (pass_band && std::abs(ch.w) >= cfg.weight_threshold) {
+        // Fast reject below weight_threshold BEFORE running 4 extra neighbor CPPN queries!
+        if (std::abs(ch.w) < cfg.weight_threshold) {
+          continue;
+        }
+        bool pass_band = true;
+        if (cfg.band_threshold > 0.0f) {
+          // Risi & Stanley (2012) band pruning: compare cell value against its 4 spatial neighbors
+          float step = ch.half_w * 2.0f;
+          auto qfn = [&](float tx, float ty) -> float {
+            return outgoing
+                       ? cppn.query(ax, ay, tx, ty, cfg.include_distance)
+                       : cppn.query(tx, ty, ax, ay, cfg.include_distance);
+          };
+          float d_left = std::abs(ch.w - qfn(ch.cx - step, ch.cy));
+          float d_right = std::abs(ch.w - qfn(ch.cx + step, ch.cy));
+          float d_down = std::abs(ch.w - qfn(ch.cx, ch.cy - step));
+          float d_up = std::abs(ch.w - qfn(ch.cx, ch.cy + step));
+          float band = std::max(std::min(d_left, d_right), std::min(d_down, d_up));
+          pass_band = (band >= cfg.band_threshold);
+        }
+        if (pass_band) {
           links.push_back(ExtractedLink{ch.cx, ch.cy, ch.w});
         }
       } else {
-        prune_and_extract(ch_idx, cppn, ax, ay, outgoing, cfg, scratch, links, rects);
+        prune_and_extract(ch_idx, cppn, ax, ay, outgoing, cfg, links, rects);
       }
     }
   }
@@ -440,8 +474,7 @@ ESSubstratePhenotype develop_single_impl(
     const std::vector<std::pair<float, float>>& out_pts,
     const ESHyperNeatConfig& cfg,
     bool record_quadtree,
-    QuadTree& qt,
-    std::vector<float>& scratch) {
+    QuadTree& qt) {
   int expected_in = cfg.include_distance ? 5 : 4;
   FastCppn cppn;
   cppn.compile(cppn_genome, expected_in);
@@ -456,6 +489,7 @@ ESSubstratePhenotype develop_single_impl(
     float y = 0.0f;
     int level = 1;
     float max_in_w = 0.0f;
+    uint64_t queried_in_mask = 0;
   };
   struct RawEdge {
     int src_kind;  // 0=input, 1=hidden
@@ -481,11 +515,11 @@ ESSubstratePhenotype develop_single_impl(
   for (int i = 0; i < n_in; ++i) {
     float ix = in_pts[static_cast<size_t>(i)].first;
     float iy = in_pts[static_cast<size_t>(i)].second;
-    qt.subdivide_and_init(cppn, ix, iy, true, cfg, scratch);
+    qt.subdivide_and_init(cppn, ix, iy, true, cfg);
     links.clear();
     // Record quadtree rects for the first input neuron (clean visualization without overdraw)
     std::vector<ESQuadRect>* rec_ptr = (record_quadtree && i == 0) ? &recorded_rects : nullptr;
-    qt.prune_and_extract(0, cppn, ix, iy, true, cfg, scratch, links, rec_ptr);
+    qt.prune_and_extract(0, cppn, ix, iy, true, cfg, links, rec_ptr);
 
     for (const auto& lk : links) {
       float w = express_weight(lk.raw_w, cfg);
@@ -497,24 +531,29 @@ ESSubstratePhenotype develop_single_impl(
       if (it == coord_to_hidden.end()) {
         h_idx = static_cast<int>(hidden.size());
         coord_to_hidden.emplace(ck, h_idx);
-        hidden.push_back(DiscoveredHidden{lk.x, lk.y, 1, std::abs(w)});
+        hidden.push_back(DiscoveredHidden{lk.x, lk.y, 1, std::abs(w), 0});
       } else {
         h_idx = it->second;
         if (std::abs(w) > hidden[static_cast<size_t>(h_idx)].max_in_w) {
           hidden[static_cast<size_t>(h_idx)].max_in_w = std::abs(w);
         }
       }
+      if (i < 64) {
+        hidden[static_cast<size_t>(h_idx)].queried_in_mask |= (uint64_t{1} << i);
+      }
       raw_edges.push_back(RawEdge{0, i, 1, h_idx, w});
     }
   }
 
   // Symmetrically evaluate CPPN receptive fields from all inputs to every quadtree-discovered
-  // level-1 hidden neuron (mirrors Phase 3 hidden->output so placed neurons aren't single-input blind).
+  // level-1 hidden neuron (skipping pairs already queried during Phase 1!).
   int num_h_lvl1 = static_cast<int>(hidden.size());
   for (int h = 0; h < num_h_lvl1; ++h) {
     float hx = hidden[static_cast<size_t>(h)].x;
     float hy = hidden[static_cast<size_t>(h)].y;
+    uint64_t qmask = hidden[static_cast<size_t>(h)].queried_in_mask;
     for (int i = 0; i < n_in; ++i) {
+      if (i < 64 && (qmask & (uint64_t{1} << i)) != 0) continue;
       float raw = cppn.query(
           in_pts[static_cast<size_t>(i)].first,
           in_pts[static_cast<size_t>(i)].second,
@@ -539,9 +578,9 @@ ESSubstratePhenotype develop_single_impl(
     for (int h = wave_start; h < wave_end; ++h) {
       float hx = hidden[static_cast<size_t>(h)].x;
       float hy = hidden[static_cast<size_t>(h)].y;
-      qt.subdivide_and_init(cppn, hx, hy, true, cfg, scratch);
+      qt.subdivide_and_init(cppn, hx, hy, true, cfg);
       links.clear();
-      qt.prune_and_extract(0, cppn, hx, hy, true, cfg, scratch, links, nullptr);
+      qt.prune_and_extract(0, cppn, hx, hy, true, cfg, links, nullptr);
 
       for (const auto& lk : links) {
         float w = express_weight(lk.raw_w, cfg);
@@ -775,6 +814,16 @@ std::vector<std::pair<float, float>> extract_2d_coords(const mx::array& arr) {
 
 } // namespace
 
+ESSubstratePhenotype es_hyperneat_develop_genome_pts(
+    const NeatGenome& cppn,
+    const std::vector<std::pair<float, float>>& in_pts,
+    const std::vector<std::pair<float, float>>& out_pts,
+    const ESHyperNeatConfig& config,
+    bool record_quadtree) {
+  QuadTree qt;
+  return develop_single_impl(cppn, in_pts, out_pts, config, record_quadtree, qt);
+}
+
 ESSubstratePhenotype es_hyperneat_develop_genome(
     const NeatGenome& cppn,
     const mx::array& input_coords,
@@ -784,10 +833,7 @@ ESSubstratePhenotype es_hyperneat_develop_genome(
   validate_es_config_and_coords(input_coords, output_coords, config);
   auto in_pts = extract_2d_coords(input_coords);
   auto out_pts = extract_2d_coords(output_coords);
-  QuadTree qt;
-  std::vector<float> scratch;
-  scratch.reserve(128);
-  return develop_single_impl(cppn, in_pts, out_pts, config, record_quadtree, qt, scratch);
+  return es_hyperneat_develop_genome_pts(cppn, in_pts, out_pts, config, record_quadtree);
 }
 
 NeatBatch es_hyperneat_develop_batch(
@@ -804,22 +850,41 @@ NeatBatch es_hyperneat_develop_batch(
 
   int n_in = static_cast<int>(in_pts.size());
   int n_out = static_cast<int>(out_pts.size());
+  int P = static_cast<int>(cppns.size());
 
-  std::vector<NeatGenome> phenos;
-  phenos.reserve(cppns.size());
-  QuadTree qt;
-  std::vector<float> scratch;
-  scratch.reserve(128);
+  std::vector<NeatGenome> phenos(static_cast<size_t>(P));
+  int hw_threads = static_cast<int>(std::thread::hardware_concurrency());
+  int num_threads = (P >= 8 && hw_threads > 1) ? std::min(P, hw_threads) : 1;
 
-  for (const auto& cppn : cppns) {
-    auto dev = develop_single_impl(cppn, in_pts, out_pts, config, false, qt, scratch);
-    phenos.push_back(std::move(dev.genome));
+  if (num_threads <= 1) {
+    QuadTree qt;
+    for (int p = 0; p < P; ++p) {
+      auto dev = develop_single_impl(cppns[static_cast<size_t>(p)], in_pts, out_pts, config, false, qt);
+      phenos[static_cast<size_t>(p)] = std::move(dev.genome);
+    }
+  } else {
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<size_t>(num_threads));
+    int chunk = (P + num_threads - 1) / num_threads;
+    for (int t = 0; t < num_threads; ++t) {
+      int p0 = t * chunk;
+      int p1 = std::min(P, p0 + chunk);
+      if (p0 >= p1) break;
+      workers.emplace_back([&, p0, p1]() {
+        QuadTree qt;
+        for (int p = p0; p < p1; ++p) {
+          auto dev = develop_single_impl(cppns[static_cast<size_t>(p)], in_pts, out_pts, config, false, qt);
+          phenos[static_cast<size_t>(p)] = std::move(dev.genome);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
   }
 
   NeatConfig compile_cfg;
   compile_cfg.num_inputs = n_in;
   compile_cfg.num_outputs = n_out;
-  compile_cfg.popsize = static_cast<int>(phenos.size());
+  compile_cfg.popsize = P;
   compile_cfg.max_nodes = n_in + n_out + config.max_hidden_nodes;
   compile_cfg.max_conns = config.max_conns;
   return neat_compile_batch(phenos, compile_cfg);

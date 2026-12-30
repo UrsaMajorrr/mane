@@ -64,6 +64,14 @@ ESSubstratePhenotype es_hyperneat_develop_genome(
     const ESHyperNeatConfig& config,
     bool record_quadtree = false);
 
+/// Host-coordinate overload of `es_hyperneat_develop_genome` (zero MLX syncs; thread-safe).
+ESSubstratePhenotype es_hyperneat_develop_genome_pts(
+    const NeatGenome& cppn,
+    const std::vector<std::pair<float, float>>& input_pts,
+    const std::vector<std::pair<float, float>>& output_pts,
+    const ESHyperNeatConfig& config,
+    bool record_quadtree = false);
+
 /// Develop an entire population of CPPN genomes into a GPU-ready `NeatBatch` (variable-topology
 /// CSR format) ready for single-dispatch Metal `neat_forward` or `neat_cartpole_rollout`.
 NeatBatch es_hyperneat_develop_batch(
