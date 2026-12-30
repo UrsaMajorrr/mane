@@ -77,6 +77,7 @@ struct NeatConfig {
   std::vector<NeatActivation> allowed_hidden_activations;
   float activation_mutate_rate = 0.0f;
   bool initial_full_connect = true;
+  float initial_connect_prob = 1.0f;
 
   // Weight & bias mutation
   float weight_init_std = 1.0f;

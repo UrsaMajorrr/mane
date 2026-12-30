@@ -56,6 +56,7 @@ class NEAT:
         allowed_hidden_activations: Sequence[str | _core.NeatActivation] | None = None,
         activation_mutate_rate: float = 0.0,
         initial_full_connect: bool = True,
+        initial_connect_prob: float = 1.0,
         weight_init_std: float = 1.0,
         weight_mutate_rate: float = 0.8,
         weight_perturb_rate: float = 0.9,
@@ -94,6 +95,7 @@ class NEAT:
             ]
         cfg.activation_mutate_rate = activation_mutate_rate
         cfg.initial_full_connect = initial_full_connect
+        cfg.initial_connect_prob = initial_connect_prob
         cfg.weight_init_std = weight_init_std
         cfg.weight_mutate_rate = weight_mutate_rate
         cfg.weight_perturb_rate = weight_perturb_rate
