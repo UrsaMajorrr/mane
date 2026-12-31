@@ -48,6 +48,21 @@ from mane.poet import EnhancedPOET, POET, PoetEnv, PoetNiche
 from mane.poet_gym import BipedalWalkerPOET, GymPoetEnv, PoetGymConfig
 from mane.robots import MazeRobot, OctopusArm, PlanarWalker
 from mane.rtneat import RtNEAT, RtNeatArena
+from mane.sodarace import (
+    CPPNSodaracer,
+    SODARACE_PRESETS,
+    SODARACE_TRACKS,
+    SodaraceCreature,
+    SodaraceEnv,
+    SodaraceMass,
+    SodaraceMorphologyEvolver,
+    SodaraceMuscleAdapter,
+    SodaraceRaceEntry,
+    SodaraceRaceResult,
+    SodaraceSpring,
+    sodarace_preset,
+)
+from mane.sodarace_studio import SodaraceStudio
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
 from mane.world_model import MDNRNN, VisionVAE, VisualDodgeArena, WorldModel
 
@@ -69,6 +84,7 @@ __all__ = [
     "CMAMEGA",
     "CdnMLXModel",
     "CoDeepNEAT",
+    "CPPNSodaracer",
     "CPPN",
     "DCTEncoder",
     "DIP",
@@ -130,6 +146,17 @@ __all__ = [
     "RtNeatArena",
     "SimpleGA",
     "SNES",
+    "SODARACE_PRESETS",
+    "SODARACE_TRACKS",
+    "SodaraceCreature",
+    "SodaraceEnv",
+    "SodaraceMass",
+    "SodaraceMorphologyEvolver",
+    "SodaraceMuscleAdapter",
+    "SodaraceRaceEntry",
+    "SodaraceRaceResult",
+    "SodaraceSpring",
+    "SodaraceStudio",
     "SoftOrderMLXModel",
     "Strategy",
     "Substrate",
@@ -143,6 +170,7 @@ __all__ = [
     "merge_mlx_models",
     "rastrigin",
     "rosenbrock",
+    "sodarace_preset",
     "sphere",
     "viz",
 ]

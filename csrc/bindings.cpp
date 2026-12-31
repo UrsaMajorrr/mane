@@ -27,6 +27,7 @@
 #include "mane/adaptive_ntm.hpp"
 #include "mane/genai.hpp"
 #include "mane/robots.hpp"
+#include "mane/sodarace.hpp"
 #include "mane/strategies.hpp"
 
 namespace nb = nanobind;
@@ -2589,4 +2590,149 @@ NB_MODULE(_core, m) {
 
   m.def("evaluate_platformer_level", &mane::evaluate_platformer_level, nb::arg("tile_grid"));
   m.def("evaluate_platformer_batch", &mane::evaluate_platformer_batch, nb::arg("tile_grids"));
+
+  // --------------------------------------------------------------------------
+  // Sodarace — Classic SodaConstructor / Sodarace Mass-Spring-Muscle Engine
+  // --------------------------------------------------------------------------
+  nb::enum_<mane::SodaraceFitnessMode>(m, "SodaraceFitnessMode")
+      .value("Distance", mane::SodaraceFitnessMode::Distance)
+      .value("Sprint", mane::SodaraceFitnessMode::Sprint)
+      .value("Height", mane::SodaraceFitnessMode::Height)
+      .value("MaxDistance", mane::SodaraceFitnessMode::MaxDistance);
+
+  nb::class_<mane::SodaraceConfig>(m, "SodaraceConfig")
+      .def(nb::init<>())
+      .def_rw("gravity", &mane::SodaraceConfig::gravity)
+      .def_rw("air_damping", &mane::SodaraceConfig::air_damping)
+      .def_rw("spring_k", &mane::SodaraceConfig::spring_k)
+      .def_rw("spring_damping", &mane::SodaraceConfig::spring_damping)
+      .def_rw("wave_speed", &mane::SodaraceConfig::wave_speed)
+      .def_rw("wave_amplitude", &mane::SodaraceConfig::wave_amplitude)
+      .def_rw("wave_phase", &mane::SodaraceConfig::wave_phase)
+      .def_rw("surface_friction", &mane::SodaraceConfig::surface_friction)
+      .def_rw("surface_restitution", &mane::SodaraceConfig::surface_restitution)
+      .def_rw("dt", &mane::SodaraceConfig::dt)
+      .def_rw("substeps", &mane::SodaraceConfig::substeps)
+      .def_rw("max_steps", &mane::SodaraceConfig::max_steps)
+      .def_rw("max_spring_force", &mane::SodaraceConfig::max_spring_force)
+      .def_rw("auto_place", &mane::SodaraceConfig::auto_place)
+      .def_rw("start_clearance", &mane::SodaraceConfig::start_clearance)
+      .def_rw("fitness_mode", &mane::SodaraceConfig::fitness_mode);
+
+  nb::class_<mane::SodaraceTerrain>(m, "SodaraceTerrain")
+      .def(nb::init<mx::array, mx::array, float, float, float, bool, float, float, bool, float, std::string>(),
+           nb::arg("heights"),
+           nb::arg("pit_mask"),
+           nb::arg("x_start") = -4.0f,
+           nb::arg("dx") = 0.25f,
+           nb::arg("finish_x") = 20.0f,
+           nb::arg("use_walls") = false,
+           nb::arg("wall_x_min") = -3.0f,
+           nb::arg("wall_x_max") = 15.0f,
+           nb::arg("use_ceiling") = false,
+           nb::arg("ceiling_y") = 8.0f,
+           nb::arg("name") = "custom")
+      .def_rw("heights", &mane::SodaraceTerrain::heights)
+      .def_rw("pit_mask", &mane::SodaraceTerrain::pit_mask)
+      .def_rw("x_start", &mane::SodaraceTerrain::x_start)
+      .def_rw("dx", &mane::SodaraceTerrain::dx)
+      .def_rw("finish_x", &mane::SodaraceTerrain::finish_x)
+      .def_rw("use_walls", &mane::SodaraceTerrain::use_walls)
+      .def_rw("wall_x_min", &mane::SodaraceTerrain::wall_x_min)
+      .def_rw("wall_x_max", &mane::SodaraceTerrain::wall_x_max)
+      .def_rw("use_ceiling", &mane::SodaraceTerrain::use_ceiling)
+      .def_rw("ceiling_y", &mane::SodaraceTerrain::ceiling_y)
+      .def_rw("name", &mane::SodaraceTerrain::name);
+
+  nb::class_<mane::SodaraceCreature>(m, "SodaraceCreature")
+      .def(nb::init<>())
+      .def_rw("name", &mane::SodaraceCreature::name)
+      .def_rw("mass_x", &mane::SodaraceCreature::mass_x)
+      .def_rw("mass_y", &mane::SodaraceCreature::mass_y)
+      .def_rw("mass_weight", &mane::SodaraceCreature::mass_weight)
+      .def_rw("mass_fixed", &mane::SodaraceCreature::mass_fixed)
+      .def_rw("spring_a", &mane::SodaraceCreature::spring_a)
+      .def_rw("spring_b", &mane::SodaraceCreature::spring_b)
+      .def_rw("spring_rest", &mane::SodaraceCreature::spring_rest)
+      .def_rw("spring_is_muscle", &mane::SodaraceCreature::spring_is_muscle)
+      .def_rw("spring_amplitude", &mane::SodaraceCreature::spring_amplitude)
+      .def_rw("spring_phase", &mane::SodaraceCreature::spring_phase)
+      .def_rw("spring_k_scale", &mane::SodaraceCreature::spring_k_scale);
+
+  nb::class_<mane::SodaraceBatch>(m, "SodaraceBatch")
+      .def(nb::init<int, int, int, mx::array, mx::array, mx::array, mx::array, mx::array, mx::array, mx::array>(),
+           nb::arg("popsize"),
+           nb::arg("max_masses"),
+           nb::arg("max_springs"),
+           nb::arg("mass_count"),
+           nb::arg("spring_count"),
+           nb::arg("mass_init_xy"),
+           nb::arg("mass_props"),
+           nb::arg("spring_nodes"),
+           nb::arg("spring_params"),
+           nb::arg("spring_stiffness"))
+      .def_ro("popsize", &mane::SodaraceBatch::popsize)
+      .def_ro("max_masses", &mane::SodaraceBatch::max_masses)
+      .def_ro("max_springs", &mane::SodaraceBatch::max_springs)
+      .def_ro("mass_count", &mane::SodaraceBatch::mass_count)
+      .def_ro("spring_count", &mane::SodaraceBatch::spring_count)
+      .def_ro("mass_init_xy", &mane::SodaraceBatch::mass_init_xy)
+      .def_ro("mass_props", &mane::SodaraceBatch::mass_props)
+      .def_ro("spring_nodes", &mane::SodaraceBatch::spring_nodes)
+      .def_ro("spring_params", &mane::SodaraceBatch::spring_params)
+      .def_ro("spring_stiffness", &mane::SodaraceBatch::spring_stiffness);
+
+  nb::class_<mane::SodaraceRolloutResult>(m, "SodaraceRolloutResult")
+      .def_ro("fitness", &mane::SodaraceRolloutResult::fitness)
+      .def_ro("descriptors", &mane::SodaraceRolloutResult::descriptors)
+      .def_ro("metrics", &mane::SodaraceRolloutResult::metrics);
+
+  nb::class_<mane::SodaraceTrajectory>(m, "SodaraceTrajectory")
+      .def_ro("mass_xy", &mane::SodaraceTrajectory::mass_xy)
+      .def_ro("contacts", &mane::SodaraceTrajectory::contacts)
+      .def_ro("muscle_strain", &mane::SodaraceTrajectory::muscle_strain)
+      .def_ro("com_xy", &mane::SodaraceTrajectory::com_xy)
+      .def_ro("wave_theta", &mane::SodaraceTrajectory::wave_theta)
+      .def_ro("descriptors", &mane::SodaraceTrajectory::descriptors)
+      .def_ro("start_com_x", &mane::SodaraceTrajectory::start_com_x)
+      .def_ro("final_com_x", &mane::SodaraceTrajectory::final_com_x)
+      .def_ro("max_com_x", &mane::SodaraceTrajectory::max_com_x)
+      .def_ro("max_height", &mane::SodaraceTrajectory::max_height)
+      .def_ro("distance", &mane::SodaraceTrajectory::distance)
+      .def_ro("fitness", &mane::SodaraceTrajectory::fitness)
+      .def_ro("finish_step", &mane::SodaraceTrajectory::finish_step);
+
+  m.def(
+      "sodarace_terrain_preset",
+      &mane::sodarace_terrain_preset,
+      nb::arg("name"),
+      nb::arg("course_len") = 30.0f,
+      nb::arg("dx") = 0.25f,
+      nb::arg("seed") = 0,
+      "Build a built-in Sodarace race track ('flat', 'hills', 'bumpy', 'stairs', 'hurdles', 'agility', 'bowl').");
+  m.def(
+      "sodarace_terrain_from_poet",
+      &mane::sodarace_terrain_from_poet,
+      nb::arg("poet_terrain"),
+      nb::arg("name") = "poet",
+      "Convert a MANE POET / Enhanced POET terrain heightfield into a SodaraceTerrain.");
+  m.def(
+      "sodarace_compile_batch",
+      &mane::sodarace_compile_batch,
+      nb::arg("creatures"),
+      "Pack variable-topology SodaraceCreature list into a zero-copy GPU SodaraceBatch.");
+  m.def(
+      "sodarace_rollout_batch",
+      &mane::sodarace_rollout_batch,
+      nb::arg("batch"),
+      nb::arg("terrain"),
+      nb::arg("config") = mane::SodaraceConfig{},
+      "Run single-dispatch Metal GPU rollout across a SodaraceBatch.");
+  m.def(
+      "sodarace_record",
+      &mane::sodarace_record,
+      nb::arg("creature"),
+      nb::arg("terrain"),
+      nb::arg("config") = mane::SodaraceConfig{},
+      "Record a full frame-by-frame trajectory for a single SodaraceCreature.");
 }
