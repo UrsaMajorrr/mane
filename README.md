@@ -55,7 +55,7 @@ Inspired by [*Neuroevolution: Harnessing Creativity in AI Agent Design*](https:/
 | **Open-Ended Coevolution** | `POET`, `EnhancedPOET` (PATA-EC, unbounded 1D-CPPN terrains, ANNECS) with both authentic Box2D `BipedalWalkerPOET` (`env_backend="gym"`) and fused Metal `PoetEnv` (`env_backend="metal"`) | Wang et al. 2019, 2020 |
 | **Meta-Learning & Plasticity** | `GLO`, `TaylorGLO`, `PANGAEA`, `PBT` (+ augmentation schedules), `HebbianMetaLearner` (fused Metal ABCD + OOD lifetime adaptation), `EvolvedOptimizer`, `ESMAML` (`ESMAMLNav`, `ESMAMLCartPole`), `AdaptiveESHyperNEAT` (unified CPPN quadtree + neuromodulated plasticity), `EvolvedNTM` / `NeuralTuringMachine` | Gonzalez & Miikkulainen 2020; Bingham et al. 2020; Jaderberg et al. 2017; Song et al. 2020; Risi & Stanley 2012; Graves et al. 2014; Greve et al. 2016 |
 | **Generative AI Synergies** | `EvolutionaryModelMerge` (`merge_task_arithmetic`, `merge_slerp`, `merge_ties`, `merge_dare_ties`), `DataFlowModelMerge` (`DataFlowMergedModel` DFS layer-stacking), `WorldModel` (`VisionVAE`, `MDNRNN`, `VisualDodgeArena`), `LatentVariableEvolution` (`PlatformerLevelVAE` + C++20 jump-physics A\* + CMA-ES / MAP-Elites) | Akiba et al. 2024; Yadav et al. 2023; Yu et al. 2024; Ha & Schmidhuber 2018; Volz et al. 2018 |
-| **Metal Benchmark Envs** | `CartPole`, `MazeRobot`, `PlanarWalker`, `OctopusArm`, `SodaraceEnv` (+ `SodaraceStudio`, `SodaraceMuscleAdapter`, `CPPNSodaracer`, `SodaraceMorphologyEvolver`), `sphere`, `rosenbrock`, `rastrigin` | Fused single-dispatch Metal GPU kernels |
+| **Metal Benchmark Envs** | `CartPole`, `MazeRobot`, `PlanarWalker`, `OctopusArm`, `SodaraceEnv` (+ `SodaraceStudio`, `SodaraceInventionLab`, `SodaraceMuscleAdapter`, `CPPNSodaracer`, `SodaraceMorphologyEvolver`), `sphere`, `rosenbrock`, `rastrigin` | Fused single-dispatch Metal GPU kernels |
 
 ---
 
@@ -167,6 +167,9 @@ python examples/interactive_3d_studio.py --serve
 
 # Interactive SodaConstructor / Sodarace browser studio & Metal GPU evolution lab
 python examples/sodarace_studio.py --serve
+
+# Tabula-rasa AI hardware invention lab (zero human templates: chasm, wet ice, high-jump, cliffs)
+python examples/invent_hardware.py
 
 # Render any animation suite (requires `.[viz]`)
 python examples/animate_2d.py

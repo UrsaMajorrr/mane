@@ -292,3 +292,57 @@ def test_sodarace_validation_and_viz(tmp_path):
         tmp_path / "showcase.gif", num_frames=8, dpi=60,
     )
     assert gif2.exists() and gif2.stat().st_size > 1000
+
+
+def test_sodarace_kinematics_and_de_novo_hardware_invention(tmp_path):
+    """Verify kinematic telemetry (airborne clearance, rotary rev count) & tabula-rasa Invention Lab."""
+    # 1. Verify Metal GPU vs CPU parity for kinematics tensor on chasm, cliff, tunnel, ice
+    creatures = [mane.sodarace_preset("amoeba"), mane.sodarace_preset("hopper")]
+    for track in ("chasm", "cliff", "tunnel", "ice"):
+        env = mane.SodaraceEnv(track, max_steps=160)
+        gpu_res = env.evaluate(creatures, return_details=True)
+        mx.eval(gpu_res.fitness, gpu_res.kinematics)
+        if mx.default_device() == mx.gpu:
+            mx.set_default_device(mx.cpu)
+            try:
+                cpu_res = env.evaluate(creatures, return_details=True)
+                mx.eval(cpu_res.fitness, cpu_res.kinematics)
+            finally:
+                mx.set_default_device(mx.gpu)
+            max_abs = float(mx.max(mx.abs(gpu_res.kinematics - cpu_res.kinematics)).item())
+            scale = max(1.0, float(mx.max(mx.abs(cpu_res.kinematics)).item()))
+            assert max_abs <= 2e-3 * scale, f"{track} kinematics GPU/CPU mismatch: {max_abs}"
+
+    # 2. Rolling amoeba should register significant body-frame rotation (> 1.0 full revolution)
+    tr_amoeba = mane.SodaraceEnv("flat", max_steps=600).record(mane.sodarace_preset("amoeba"))
+    assert tr_amoeba.total_revolutions > 1.0
+
+    # 3. Tabula-rasa Hardware Invention Lab on Ballistic Jump & Ice Ratchet (zero human templates!)
+    lab_jump = mane.SodaraceInventionLab("catapult", grid_shape=(6, 6), batch_size=64, seed=7)
+    stats_j = lab_jump.run(generations=18)
+    assert stats_j["filled_niches"] >= 6
+    assert lab_jump.best_patent is not None
+    assert lab_jump.best_patent.max_airborne > 0.25
+    assert "Patent #1" in lab_jump.patent_report()
+
+    lab_ice = mane.SodaraceInventionLab("ice", grid_shape=(6, 6), batch_size=64, seed=11)
+    stats_i = lab_ice.run(generations=18)
+    assert stats_i["filled_niches"] >= 6
+    assert lab_ice.best_patent is not None and lab_ice.best_patent.distance > 1.0
+
+    # 4. Invention Lab HTTP endpoint in SodaraceStudio
+    studio = mane.SodaraceStudio()
+    out = studio.run_invention({"challenge": "catapult", "generations": 8, "batch_size": 32, "max_steps": 180})
+    assert out["filled_niches"] >= 2 and len(out["patents"]) == out["filled_niches"]
+
+    # 5. Inventions gallery GIF rendering
+    race_j = lab_jump.env.race([lab_jump.best_patent.creature])
+    race_i = lab_ice.env.race([lab_ice.best_patent.creature])
+    gif = sodarace_viz.animate_inventions_gallery(
+        [("Jump", lab_jump.best_patent, race_j), ("Ice", lab_ice.best_patent, race_i)],
+        tmp_path / "inventions.gif",
+        num_frames=8,
+        dpi=60,
+    )
+    assert gif.exists() and gif.stat().st_size > 1000
+

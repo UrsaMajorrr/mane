@@ -39,6 +39,7 @@ from mane.sodarace import (
     SodaraceMuscleAdapter,
     sodarace_preset,
 )
+from mane.sodarace_invention import INVENTION_CHALLENGES, SodaraceInventionLab, make_challenge_env
 from mane.strategies import CMAES
 
 
@@ -111,6 +112,10 @@ class SodaraceStudio:
             "default_track": self.default_track,
             "default_preset": self.default_preset,
             "tracks": list(SODARACE_TRACKS),
+            "challenges": [
+                {"name": c.name, "title": c.title, "description": c.description, "track": c.track}
+                for c in INVENTION_CHALLENGES.values()
+            ],
             "preset_names": list(SODARACE_PRESETS),
             "presets": {k: v.to_dict() for k, v in self.presets.items()},
             "config": _config_to_dict(_core.SodaraceConfig()),
@@ -250,6 +255,43 @@ class SodaraceStudio:
             "creature": champion.to_dict(),
         }
 
+    def run_invention(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Run Tabula-Rasa De Novo Hardware Invention (MAP-Elites over variable topologies)."""
+        challenge = str(payload.get("challenge", "chasm"))
+        generations = int(np.clip(int(payload.get("generations", 40)), 6, 140))
+        batch_size = int(np.clip(int(payload.get("batch_size", 128)), 24, 384))
+        seed = int(payload.get("seed", int(time.time()) % 100000))
+        max_steps = int(np.clip(int(payload.get("max_steps", 480)), 180, 900))
+
+        env = make_challenge_env(challenge, max_steps=max_steps)
+        lab = SodaraceInventionLab(
+            challenge,
+            env=env,
+            grid_shape=(6, 6),
+            batch_size=batch_size,
+            seed=seed,
+        )
+        with self._lock:
+            stats = lab.run(generations=generations)
+
+        patents = [p.to_summary_dict() for p in lab.archive.values()]
+        patents.sort(key=lambda d: d["fitness"], reverse=True)
+        return {
+            "challenge": challenge,
+            "track": env.terrain.name,
+            "config": _config_to_dict(env.config),
+            "grid_shape": [lab.grid_h, lab.grid_w],
+            "filled_niches": stats["filled_niches"],
+            "total_niches": stats["total_niches"],
+            "elapsed_ms": round(stats["elapsed_s"] * 1000.0, 1),
+            "total_evals": stats["total_evals"],
+            "throughput_msteps_s": round(stats["throughput_msteps_s"], 2),
+            "best_fitness": round(stats["best_fitness"], 3),
+            "best_archetype": stats["best_archetype"],
+            "curve": [round(float(h["best_fitness"]), 3) for h in lab.history],
+            "patents": patents,
+        }
+
     def create_server(self, host: str = "127.0.0.1", port: int = 8766) -> ThreadingHTTPServer:
         studio = self
 
@@ -299,6 +341,8 @@ class SodaraceStudio:
                         self._send_json(200, studio.run_race(payload))
                     elif parsed.path == "/api/evolve":
                         self._send_json(200, studio.run_evolution(payload))
+                    elif parsed.path == "/api/invent":
+                        self._send_json(200, studio.run_invention(payload))
                     elif parsed.path == "/api/xml/export":
                         c = SodaraceCreature.from_dict(payload["creature"])
                         cfg = _config_from_dict(payload.get("config"))
@@ -606,6 +650,21 @@ _STUDIO_HTML = r"""<!DOCTYPE html>
       <button class="btn primary" id="btnEvolve" onclick="runGpuEvolution()">Evolve on Metal GPU</button>
       <canvas id="evoSpark"></canvas>
       <div class="evo-log" id="evoLog">Click <b>Evolve on Metal GPU</b> to breed a champion for the active track.</div>
+    </div>
+
+    <div class="card">
+      <h3>De Novo Hardware Invention Lab</h3>
+      <select id="invChallenge">
+        <option value="chasm">Chasm Crosser (Vault Bottomless Pit)</option>
+        <option value="ice">Ice Ratchet (Low Friction mu=0.06)</option>
+        <option value="catapult">Ballistic Launcher (Airborne Jump)</option>
+        <option value="cliff">Cliff Climber (0.42m Steep Ledges)</option>
+        <option value="tunnel">Cave Crawler (1.65m Low Ceiling)</option>
+        <option value="agility">All-Terrain Adaptor</option>
+      </select>
+      <button class="btn primary" id="btnInvent" onclick="runDeNovoInvention()">Invent From Scratch (Zero Templates)</button>
+      <div id="invGrid" style="display:grid;grid-template-columns:repeat(6,1fr);gap:3px;min-height:112px;background:#090e19;padding:4px;border:1px solid var(--border);border-radius:6px;"></div>
+      <div class="evo-log" id="invLog">Starts from bare 3-mass triangles. Click any glowing cell to inspect &amp; test an AI-invented technology.</div>
     </div>
 
     <div class="card">
@@ -965,27 +1024,32 @@ function stepPhysics(dt) {
 
         const tr = sampleTerrain(npx);
         if (!tr.pit && npy < tr.h) {
-          const invN = 1.0 / Math.sqrt(1.0 + tr.slope * tr.slope);
-          const nx = -tr.slope * invN, ny = invN;
-          const tx = ny, ty = -nx;
-          const pen = (tr.h - npy) * ny;
-          npx += nx * pen; npy += ny * pen;
-          const vn = nvx * nx + nvy * ny;
-          let vt = nvx * tx + nvy * ty;
-          if (vn < 0) {
-            const e = (-vn > 0.35) ? cfg.surface_restitution : 0.0;
-            const vnNew = -e * vn;
-            const jn = -(1.0 + e) * vn;
-            const maxJt = cfg.surface_friction * jn;
-            let vtNew = 0.0;
-            if (Math.abs(vt) > maxJt) vtNew = vt - Math.sign(vt) * maxJt;
-            if (vnNew === 0) vtNew *= restDrag;
-            nvx = vnNew * nx + vtNew * tx;
-            nvy = vnNew * ny + vtNew * ty;
+          if (tr.h - npy > 0.24) {
+            npx = px[i];
+            nvx = -cfg.surface_restitution * nvx;
           } else {
-            vt *= touchDrag;
-            nvx = vn * nx + vt * tx;
-            nvy = vn * ny + vt * ty;
+            const invN = 1.0 / Math.sqrt(1.0 + tr.slope * tr.slope);
+            const nx = -tr.slope * invN, ny = invN;
+            const tx = ny, ty = -nx;
+            const pen = (tr.h - npy) * ny;
+            npx += nx * pen; npy += ny * pen;
+            const vn = nvx * nx + nvy * ny;
+            let vt = nvx * tx + nvy * ty;
+            if (vn < 0) {
+              const e = (-vn > 0.35) ? cfg.surface_restitution : 0.0;
+              const vnNew = -e * vn;
+              const jn = -(1.0 + e) * vn;
+              const maxJt = cfg.surface_friction * jn;
+              let vtNew = 0.0;
+              if (Math.abs(vt) > maxJt) vtNew = vt - Math.sign(vt) * maxJt;
+              if (vnNew === 0) vtNew *= restDrag;
+              nvx = vnNew * nx + vtNew * tx;
+              nvy = vnNew * ny + vtNew * ty;
+            } else {
+              vt *= touchDrag;
+              nvx = vn * nx + vt * tx;
+              nvy = vn * ny + vt * ty;
+            }
           }
         }
         if (track && track.use_walls) {
@@ -1060,33 +1124,51 @@ function drawScene() {
     ctx.fillText(`${gx}m`, sx + 3 * devicePixelRatio, sy + 15 * devicePixelRatio);
   }
 
-  // Terrain fill & surface stroke
+  // Terrain fill & surface stroke (with bottomless chasm gaps & ceiling support)
   if (track) {
-    ctx.beginPath();
-    let started = false;
-    for (let i = 0; i < track.heights.length; i++) {
-      const tx = track.x_start + i * track.dx;
-      const [sx, sy] = worldToScreen(tx, track.heights[i]);
-      if (!started) { ctx.moveTo(sx, h); ctx.lineTo(sx, sy); started = true; }
-      else ctx.lineTo(sx, sy);
-    }
-    const [ex] = worldToScreen(track.x_start + (track.heights.length - 1) * track.dx, 0);
-    ctx.lineTo(ex, h); ctx.closePath();
-    const grad = ctx.createLinearGradient(0, h * 0.5, 0, h);
-    grad.addColorStop(0, "rgba(30, 58, 95, 0.72)");
-    grad.addColorStop(1, "rgba(11, 18, 32, 0.96)");
-    ctx.fillStyle = grad;
-    ctx.fill();
+    // Draw solid terrain segments separated by pits
+    let segStart = -1;
+    const drawSolidSeg = (i0, i1) => {
+      if (i1 <= i0) return;
+      ctx.beginPath();
+      const [sx0] = worldToScreen(track.x_start + i0 * track.dx, track.heights[i0]);
+      ctx.moveTo(sx0, h);
+      for (let i = i0; i <= i1; i++) {
+        const [sx, sy] = worldToScreen(track.x_start + i * track.dx, track.heights[i]);
+        ctx.lineTo(sx, sy);
+      }
+      const [sx1] = worldToScreen(track.x_start + i1 * track.dx, track.heights[i1]);
+      ctx.lineTo(sx1, h); ctx.closePath();
+      const grad = ctx.createLinearGradient(0, h * 0.5, 0, h);
+      grad.addColorStop(0, track.name === "ice" ? "rgba(56, 189, 248, 0.45)" : "rgba(30, 58, 95, 0.72)");
+      grad.addColorStop(1, "rgba(11, 18, 32, 0.96)");
+      ctx.fillStyle = grad;
+      ctx.fill();
 
-    ctx.beginPath();
+      ctx.beginPath();
+      for (let i = i0; i <= i1; i++) {
+        const [sx, sy] = worldToScreen(track.x_start + i * track.dx, track.heights[i]);
+        if (i === i0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      }
+      ctx.strokeStyle = track.name === "ice" ? "#7dd3fc" : "#38bdf8";
+      ctx.lineWidth = 2.5 * devicePixelRatio;
+      ctx.stroke();
+    };
     for (let i = 0; i < track.heights.length; i++) {
-      const tx = track.x_start + i * track.dx;
-      const [sx, sy] = worldToScreen(tx, track.heights[i]);
-      if (i === 0) ctx.moveTo(sx, sy); else ctx.lineTo(sx, sy);
+      const isPit = track.pit_mask && track.pit_mask[i] > 0.5;
+      if (!isPit && segStart < 0) segStart = i;
+      else if (isPit && segStart >= 0) { drawSolidSeg(segStart, i - 1); segStart = -1; }
     }
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 2.5 * devicePixelRatio;
-    ctx.stroke();
+    if (segStart >= 0) drawSolidSeg(segStart, track.heights.length - 1);
+
+    if (track.use_ceiling) {
+      const [, cy] = worldToScreen(0, track.ceiling_y);
+      ctx.fillStyle = "rgba(127, 29, 29, 0.25)";
+      ctx.fillRect(0, 0, w, Math.max(0, cy));
+      ctx.strokeStyle = "rgba(248, 113, 113, 0.85)";
+      ctx.lineWidth = 2.5 * devicePixelRatio;
+      ctx.beginPath(); ctx.moveTo(0, cy); ctx.lineTo(w, cy); ctx.stroke();
+    }
 
     // Start & Finish flags
     const drawFlag = (fx, label, col) => {
@@ -1188,11 +1270,12 @@ function drawSimBody(b) {
     ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
   }
 
-  // Masses
+  // Masses (radius scales with mass weight so AI-invented counterweights stand out!)
   for (let i = 0; i < b.M; i++) {
     const [sx, sy] = worldToScreen(b.px[i], b.py[i]);
+    const r = (b.fixed[i] ? 7.2 : (3.6 + 2.4 * Math.sqrt(b.mw[i]))) * devicePixelRatio;
     ctx.beginPath();
-    ctx.arc(sx, sy, (b.fixed[i] ? 7 : 5.5) * devicePixelRatio, 0, Math.PI * 2);
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
     ctx.fillStyle = b.fixed[i] ? "#fbbf24" : b.color;
     ctx.fill();
     ctx.strokeStyle = "#06101f"; ctx.lineWidth = 1.5 * devicePixelRatio; ctx.stroke();
@@ -1492,6 +1575,79 @@ async function verifyRaceOnGpu() {
     const summary = out.leaderboard.map(e => `#${e.rank} ${e.name}: ${e.distance.toFixed(2)}m`).join(" | ");
     document.getElementById("evoLog").innerHTML = `<b>GPU Official Race:</b> ${summary}`;
   }
+}
+
+let lastInventionPatents = [];
+async function runDeNovoInvention() {
+  const btn = document.getElementById("btnInvent");
+  const log = document.getElementById("invLog");
+  const gridEl = document.getElementById("invGrid");
+  btn.disabled = true; btn.textContent = "Inventing on Metal GPU...";
+  log.textContent = "Tabula-rasa MAP-Elites hardware search running from bare 3-node triangles...";
+  try {
+    const ch = document.getElementById("invChallenge").value;
+    const res = await fetch("/api/invent", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ challenge: ch, generations: 40, batch_size: 128 })
+    });
+    const out = await res.json();
+    if (out.error) throw new Error(out.error);
+    lastInventionPatents = out.patents || [];
+    Object.assign(cfg, out.config);
+    syncUIFromPhysics();
+    document.getElementById("trackSelect").value = out.track;
+    await loadTrack(out.track);
+
+    // Render clickable 6x6 Mechanical Invention Grid (Row=Rotation, Col=Airborne)
+    const [gh, gw] = out.grid_shape;
+    const byCell = {};
+    let fMin = 1e9, fMax = -1e9;
+    lastInventionPatents.forEach((p, idx) => {
+      byCell[`${p.cell[0]},${p.cell[1]}`] = { p, idx };
+      fMin = Math.min(fMin, p.fitness); fMax = Math.max(fMax, p.fitness);
+    });
+    gridEl.innerHTML = "";
+    for (let r = gh - 1; r >= 0; r--) {
+      for (let c = 0; c < gw; c++) {
+        const hit = byCell[`${r},${c}`];
+        const cellBtn = document.createElement("button");
+        cellBtn.style.cssText = "border:none;border-radius:3px;height:18px;cursor:pointer;font-size:9px;padding:0;";
+        if (hit) {
+          const norm = Math.max(0.15, Math.min(1, (hit.p.fitness - fMin) / Math.max(0.1, fMax - fMin)));
+          const hue = Math.round(190 - norm * 145);
+          cellBtn.style.background = `hsl(${hue}, 82%, ${34 + Math.round(norm * 26)}%)`;
+          cellBtn.style.color = "#05101e";
+          cellBtn.title = `${hit.p.archetype} | fit=${hit.p.fitness} | air=${hit.p.max_airborne}m | revs=${hit.p.total_revolutions}`;
+          cellBtn.onclick = () => selectInventionPatent(hit.idx);
+        } else {
+          cellBtn.style.background = "#111a2e";
+          cellBtn.disabled = true;
+        }
+        gridEl.appendChild(cellBtn);
+      }
+    }
+    if (lastInventionPatents.length > 0) {
+      selectInventionPatent(0);
+    }
+    log.innerHTML = `Invented <b>${out.filled_niches}/${out.total_niches}</b> mechanisms in ${out.elapsed_ms}ms (${out.throughput_msteps_s}M steps/s). Top: <b>${out.best_archetype}</b> (${out.best_fitness})`;
+  } catch (err) {
+    log.textContent = "Error: " + err.message;
+  } finally {
+    btn.disabled = false; btn.textContent = "Invent From Scratch (Zero Templates)";
+  }
+}
+
+function selectInventionPatent(idx) {
+  const p = lastInventionPatents[idx];
+  if (!p) return;
+  pushUndo();
+  creature = cloneObj(p.creature);
+  refreshCreatureStats();
+  raceRoster.unshift({ name: p.archetype, creature: cloneObj(p.creature), enabled: true, color: "#fbbf24" });
+  renderRoster();
+  document.getElementById("invLog").innerHTML =
+    `<b>${p.archetype}</b> (fit=${p.fitness}, air=${p.max_airborne}m, revs=${p.total_revolutions})<br>${p.principles.join(" · ")}`;
+  setMode("simulate");
 }
 
 function drawSparkline(vals) {

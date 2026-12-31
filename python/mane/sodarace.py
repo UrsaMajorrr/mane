@@ -42,6 +42,10 @@ SODARACE_TRACKS: tuple[str, ...] = (
     "hurdles",
     "agility",
     "bowl",
+    "chasm",
+    "cliff",
+    "tunnel",
+    "ice",
 )
 
 SODARACE_PRESETS: tuple[str, ...] = (
@@ -59,6 +63,7 @@ _FITNESS_MODES: dict[str, _core.SodaraceFitnessMode] = {
     "sprint": _core.SodaraceFitnessMode.Sprint,
     "height": _core.SodaraceFitnessMode.Height,
     "max_distance": _core.SodaraceFitnessMode.MaxDistance,
+    "airborne_jump": _core.SodaraceFitnessMode.AirborneJump,
 }
 
 
@@ -853,6 +858,8 @@ class SodaraceEnv:
             cfg.wave_phase = float(wave_phase)
         if surface_friction is not None:
             cfg.surface_friction = float(surface_friction)
+        elif terrain is None and track == "ice" and config is None:
+            cfg.surface_friction = 0.06
         if surface_restitution is not None:
             cfg.surface_restitution = float(surface_restitution)
         if dt is not None:

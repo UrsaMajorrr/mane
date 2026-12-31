@@ -62,6 +62,14 @@ from mane.sodarace import (
     SodaraceSpring,
     sodarace_preset,
 )
+from mane.sodarace_invention import (
+    INVENTION_CHALLENGES,
+    InventionChallenge,
+    InventionPatent,
+    SodaraceInventionLab,
+    classify_invention,
+    make_challenge_env,
+)
 from mane.sodarace_studio import SodaraceStudio
 from mane.strategies import CMAES, OpenAIES, SimpleGA, SNES, Strategy
 from mane.world_model import MDNRNN, VisionVAE, VisualDodgeArena, WorldModel
@@ -110,6 +118,9 @@ __all__ = [
     "HyperNEAT",
     "HyperNetwork",
     "HyperRNN",
+    "INVENTION_CHALLENGES",
+    "InventionChallenge",
+    "InventionPatent",
     "InteractiveCPPN3D",
     "LatentVariableEvolution",
     "LifelongNDP",
@@ -150,6 +161,7 @@ __all__ = [
     "SODARACE_TRACKS",
     "SodaraceCreature",
     "SodaraceEnv",
+    "SodaraceInventionLab",
     "SodaraceMass",
     "SodaraceMorphologyEvolver",
     "SodaraceMuscleAdapter",
@@ -166,7 +178,9 @@ __all__ = [
     "VisualDodgeArena",
     "WorldModel",
     "benchmarks",
+    "classify_invention",
     "functional",
+    "make_challenge_env",
     "merge_mlx_models",
     "rastrigin",
     "rosenbrock",

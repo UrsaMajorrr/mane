@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 
 from mane.sodarace import SodaraceRaceResult
+from mane.sodarace_invention import InventionPatent
 
 
 _PALETTE = ["#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#2dd4bf"]
@@ -58,20 +59,29 @@ def _draw_race_frame(
     x_lo = cam_x - view_width * 0.45
     x_hi = cam_x + view_width * 0.55
 
-    # Draw terrain profile
+    # Draw terrain profile (breaking lines across bottomless pits!)
     heights = np.asarray(race.terrain.heights, dtype=np.float32)
+    pits = np.asarray(race.terrain.pit_mask, dtype=np.float32)
     xs_t = race.terrain.x_start + np.arange(heights.shape[0], dtype=np.float32) * race.terrain.dx
     mask = (xs_t >= x_lo - 1.0) & (xs_t <= x_hi + 1.0)
     if np.any(mask):
         tx = xs_t[mask]
         ty = heights[mask]
+        tp = pits[mask]
     else:
-        tx, ty = xs_t, heights
+        tx, ty, tp = xs_t, heights, pits
 
     y_min = float(np.min(ty)) - 0.8
     y_max = max(float(np.max(ty)) + 3.0, max(com_ys, default=1.0) + 1.8)
-    ax.fill_between(tx, y_min - 1.0, ty, color="#152540", alpha=0.88, zorder=1)
-    ax.plot(tx, ty, color="#38bdf8", lw=2.0, zorder=2)
+    solid_y = np.where(tp > 0.5, np.nan, ty)
+    ax.fill_between(tx, y_min - 1.5, solid_y, color="#152540", alpha=0.88, zorder=1)
+    ax.plot(tx, solid_y, color="#38bdf8", lw=2.0, zorder=2)
+    if np.any(tp > 0.5):
+        ax.fill_between(tx, y_min - 1.5, np.where(tp > 0.5, 0.0, np.nan), color="#3b0a18", alpha=0.38, zorder=0)
+    if bool(race.terrain.use_ceiling):
+        cy = float(race.terrain.ceiling_y)
+        ax.axhline(cy, color="#f87171", lw=2.0, ls="--", alpha=0.75, zorder=2)
+        ax.fill_between(tx, cy, max(y_max, cy + 0.5), color="#2a121b", alpha=0.45, zorder=1)
 
     # Start & Finish flags
     for fx, lbl, col in ((0.0, "START", "#34d399"), (float(race.terrain.finish_x), "FINISH", "#fbbf24")):
@@ -268,4 +278,49 @@ def animate_sodarace_showcase(
     return _save_gif(frames, Path(out_path), fps=fps)
 
 
-__all__ = ["animate_sodarace_race", "animate_sodarace_showcase"]
+def animate_inventions_gallery(
+    panels: list[tuple[str, InventionPatent, SodaraceRaceResult]],
+    out_path: str | Path,
+    *,
+    num_frames: int = 72,
+    fps: int = 18,
+    dpi: int = 100,
+    suptitle: str = "MANE De Novo AI Hardware Inventions (Zero Human Templates)",
+) -> Path:
+    """Render a 2x2 animated GIF comparing 4 tabula-rasa AI-invented technologies across challenges."""
+    plt, Image = _require_viz()
+    n = len(panels)
+    rows = 2 if n > 2 else 1
+    cols = 2 if n > 1 else 1
+    max_t = min(int(r.entries[0].trajectory.mass_xy.shape[0]) for _, _, r in panels)
+    idxs = np.linspace(0, max_t - 1, max(2, int(num_frames)), dtype=int)
+
+    fig, axes = plt.subplots(rows, cols, figsize=(12.2, 3.9 * rows + 0.7), dpi=dpi)
+    fig.patch.set_facecolor("#0b101b")
+    axes_flat = np.atleast_1d(axes).ravel()
+
+    frames = []
+    for s_idx in idxs:
+        for i, (label, patent, race) in enumerate(panels):
+            ax = axes_flat[i]
+            hdr = f"{label}: {patent.archetype} ({patent.fitness:.1f}m)"
+            _draw_race_frame(ax, race, int(s_idx), view_width=10.5, title=hdr)
+            ax.title.set_fontsize(9.2)
+            principle_short = patent.principles[0] if patent.principles else ""
+            ax.text(
+                0.02, 0.05, principle_short,
+                transform=ax.transAxes, color="#fbbf24", fontsize=7.5,
+                bbox={"facecolor": "#0b101b", "edgecolor": "#263552", "alpha": 0.85, "pad": 2.5},
+                zorder=8,
+            )
+        fig.suptitle(suptitle, color="#e6eefc", fontsize=12, fontweight="bold", y=0.985)
+        fig.subplots_adjust(left=0.05, right=0.98, top=0.90, bottom=0.06, hspace=0.36, wspace=0.14)
+        fig.canvas.draw()
+        buf = np.asarray(fig.canvas.buffer_rgba())
+        frames.append(Image.fromarray(buf[:, :, :3].copy()))
+
+    plt.close(fig)
+    return _save_gif(frames, Path(out_path), fps=fps)
+
+
+__all__ = ["animate_inventions_gallery", "animate_sodarace_race", "animate_sodarace_showcase"]

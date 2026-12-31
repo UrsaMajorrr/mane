@@ -36,10 +36,11 @@ inline constexpr int kSodaraceMaxMasses = 64;
 inline constexpr int kSodaraceMaxSprings = 192;
 
 enum class SodaraceFitnessMode : int32_t {
-  Distance = 0,     // Net horizontal CoM displacement (classic Sodarace)
-  Sprint = 1,       // Distance + early-finish time bonus upon crossing finish_x
-  Height = 2,       // Peak CoM height above terrain (classic High Jump)
-  MaxDistance = 3,  // Maximum forward CoM excursion reached at any step
+  Distance = 0,      // Net horizontal CoM displacement (classic Sodarace)
+  Sprint = 1,        // Distance + early-finish time bonus upon crossing finish_x
+  Height = 2,        // Peak CoM height above terrain (classic High Jump)
+  MaxDistance = 3,   // Maximum forward CoM excursion reached at any step
+  AirborneJump = 4,  // Peak full-body airborne clearance (lowest mass above ground)
 };
 
 struct SodaraceConfig {
@@ -109,6 +110,7 @@ struct SodaraceRolloutResult {
   mx::array fitness;      // (P,) float32 race fitness score
   mx::array descriptors;  // (P, 4) float32 QD descriptors: [mean_height, bounce_std, contact_duty, mean_vx]
   mx::array metrics;      // (P, 4) float32: [start_com_x, final_com_x, max_com_x, finish_step]
+  mx::array kinematics;   // (P, 4) float32: [max_airborne_clear, total_revolutions, peak_accel_g, efficiency]
 };
 
 struct SodaraceTrajectory {
@@ -118,17 +120,21 @@ struct SodaraceTrajectory {
   mx::array com_xy;         // (T, 2) float32 center-of-mass trajectory
   mx::array wave_theta;     // (T,) float32 global wave angle theta(t)
   mx::array descriptors;    // (4,) float32 [mean_height, bounce_std, contact_duty, mean_vx]
+  mx::array kinematics;     // (4,) float32 [max_airborne_clear, total_revolutions, peak_accel_g, efficiency]
   float start_com_x = 0.0f;
   float final_com_x = 0.0f;
   float max_com_x = 0.0f;
   float max_height = 0.0f;
+  float max_airborne = 0.0f;
+  float total_revolutions = 0.0f;
   float distance = 0.0f;
   float fitness = 0.0f;
   int finish_step = -1;
 };
 
-/// Build a canonical Sodarace racing track preset:
-///   "flat", "hills", "bumpy", "stairs", "hurdles", "agility", "bowl"
+/// Build a canonical Sodarace racing or hardware-invention track preset:
+///   "flat", "hills", "bumpy", "stairs", "hurdles", "agility", "bowl",
+///   "chasm", "cliff", "tunnel", "ice"
 SodaraceTerrain sodarace_terrain_preset(
     const std::string& name,
     float course_len = 30.0f,

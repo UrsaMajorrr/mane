@@ -110,6 +110,7 @@ inline float compute_fitness_cpu(
     float final_com_x,
     float max_com_x,
     float max_height,
+    float max_airborne,
     int finish_step,
     int max_steps,
     float finish_x) {
@@ -128,6 +129,8 @@ inline float compute_fitness_cpu(
       return max_height;
     case SodaraceFitnessMode::MaxDistance:
       return max_com_x - start_com_x;
+    case SodaraceFitnessMode::AirborneJump:
+      return max_airborne;
     default:
       return disp;
   }
@@ -142,11 +145,11 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
     const SodaraceTerrain& terrain,
     const SodaraceConfig& config) {
   static const auto kernel = mx::fast::metal_kernel(
-      "mane_sodarace_rollout_t",
+      "mane_sodarace_rollout_v2_t",
       {"mass_count", "spring_count", "mass_init_xy", "mass_props",
        "spring_nodes", "spring_params", "spring_stiffness",
        "heights", "pits", "meta", "fparams"},
-      {"fitness_out", "descriptors_out", "metrics_out"},
+      {"fitness_out", "descriptors_out", "metrics_out", "kinematics_out"},
       R"(
         uint p = thread_position_in_grid.x;
         uint P = uint(meta[0]);
@@ -189,6 +192,7 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
           for (int k = 0; k < 4; ++k) {
             descriptors_out[p * 4 + k] = 0.0f;
             metrics_out[p * 4 + k] = 0.0f;
+            kinematics_out[p * 4 + k] = 0.0f;
           }
           metrics_out[p * 4 + 3] = -1.0f;
           return;
@@ -197,6 +201,8 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
 
         float px[MAX_M];
         float py[MAX_M];
+        float prev_rx[MAX_M];
+        float prev_ry[MAX_M];
         float vx[MAX_M];
         float vy[MAX_M];
         float fx[MAX_M];
@@ -245,13 +251,25 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
         }
 
         float start_com_x = 0.0f;
+        float start_com_y = 0.0f;
         for (int i = 0; i < n_m; ++i) {
           start_com_x += m_w[i] * px[i];
+          start_com_y += m_w[i] * py[i];
         }
         start_com_x *= inv_total_mass;
+        start_com_y *= inv_total_mass;
+        for (int i = 0; i < n_m; ++i) {
+          prev_rx[i] = px[i] - start_com_x;
+          prev_ry[i] = py[i] - start_com_y;
+        }
 
         float max_com_x = start_com_x;
         float max_height = 0.0f;
+        float max_airborne = 0.0f;
+        float accum_angle = 0.0f;
+        float prev_com_vy = 0.0f;
+        float peak_accel_g = 0.0f;
+        float muscle_effort = 0.0f;
         float sum_rel_h = 0.0f;
         float sum_rel_h2 = 0.0f;
         float sum_contact_frac = 0.0f;
@@ -261,6 +279,8 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
         float air_decay = metal::max(0.0f, 1.0f - air_damping * dt_sub);
         float rest_drag = metal::max(0.0f, 1.0f - surf_fric * 6.0f * dt_sub);
         float touch_drag = metal::max(0.0f, 1.0f - surf_fric * 4.0f * dt_sub);
+        float inv_dt_outer = 1.0f / metal::max(1e-6f, dt_outer);
+        float g_norm = metal::max(1.0f, metal::abs(gravity));
 
         for (int step = 0; step < max_steps; ++step) {
           int step_contacts = 0;
@@ -287,6 +307,9 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
               float l_tgt = l0;
               if (is_m > 0.5f) {
                 l_tgt = metal::max(0.15f * l0, l0 * (1.0f + wave_amp * amp * metal::sin(theta + ph)));
+                if (sub == 0) {
+                  muscle_effort += metal::abs(wave_amp * amp * metal::cos(theta + ph)) * dt_outer;
+                }
               }
 
               float dx = px[b] - px[a];
@@ -335,37 +358,43 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
               float is_pit = (pits[idx] > 0.5f && pits[idx + 1] > 0.5f) ? 1.0f : 0.0f;
 
               if (is_pit < 0.5f && npy < th) {
-                sub_contacts += 1;
-                float inv_n = 1.0f / metal::sqrt(1.0f + slope * slope);
-                float nx = -slope * inv_n;
-                float ny = inv_n;
-                float tx = ny;
-                float ty = -nx;
-
-                float pen = (th - npy) * ny;
-                npx += nx * pen;
-                npy += ny * pen;
-
-                float vn = nvx * nx + nvy * ny;
-                float vt = nvx * tx + nvy * ty;
-                if (vn < 0.0f) {
-                  float e = (-vn > 0.35f) ? surf_rest : 0.0f;
-                  float vn_new = -e * vn;
-                  float jn = -(1.0f + e) * vn;
-                  float max_jt = surf_fric * jn;
-                  float vt_new = 0.0f;
-                  if (metal::abs(vt) > max_jt) {
-                    vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
-                  }
-                  if (vn_new == 0.0f) {
-                    vt_new *= rest_drag;
-                  }
-                  nvx = vn_new * nx + vt_new * tx;
-                  nvy = vn_new * ny + vt_new * ty;
+                if ((th - npy) > 0.24f) {
+                  // Hit vertical chasm/pit wall from below the lip: bounce horizontally, do not teleport up!
+                  npx = px[i];
+                  nvx = -surf_rest * nvx;
                 } else {
-                  vt *= touch_drag;
-                  nvx = vn * nx + vt * tx;
-                  nvy = vn * ny + vt * ty;
+                  sub_contacts += 1;
+                  float inv_n = 1.0f / metal::sqrt(1.0f + slope * slope);
+                  float nx = -slope * inv_n;
+                  float ny = inv_n;
+                  float tx = ny;
+                  float ty = -nx;
+
+                  float pen = (th - npy) * ny;
+                  npx += nx * pen;
+                  npy += ny * pen;
+
+                  float vn = nvx * nx + nvy * ny;
+                  float vt = nvx * tx + nvy * ty;
+                  if (vn < 0.0f) {
+                    float e = (-vn > 0.35f) ? surf_rest : 0.0f;
+                    float vn_new = -e * vn;
+                    float jn = -(1.0f + e) * vn;
+                    float max_jt = surf_fric * jn;
+                    float vt_new = 0.0f;
+                    if (metal::abs(vt) > max_jt) {
+                      vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
+                    }
+                    if (vn_new == 0.0f) {
+                      vt_new *= rest_drag;
+                    }
+                    nvx = vn_new * nx + vt_new * tx;
+                    nvy = vn_new * ny + vt_new * ty;
+                  } else {
+                    vt *= touch_drag;
+                    nvx = vn * nx + vt * tx;
+                    nvy = vn * ny + vt * ty;
+                  }
                 }
               }
 
@@ -398,15 +427,52 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
             }
           }
 
-          // Compute CoM and accumulate QD / race stats
+          // Compute CoM, body-frame rotation, airborne clearance, and QD stats
           float com_x = 0.0f;
           float com_y = 0.0f;
+          float com_vy = 0.0f;
+          float min_clear = 1e9f;
           for (int i = 0; i < n_m; ++i) {
             com_x += m_w[i] * px[i];
             com_y += m_w[i] * py[i];
+            com_vy += m_w[i] * vy[i];
+            float tf = (px[i] - x_start) * inv_dx;
+            int idx = int(metal::floor(tf));
+            if (idx < 0) { idx = 0; tf = 0.0f; }
+            else if (idx >= n_terr - 1) { idx = n_terr - 2; tf = float(idx + 1); }
+            float frac = metal::clamp(tf - float(idx), 0.0f, 1.0f);
+            float th = heights[idx] + frac * (heights[idx + 1] - heights[idx]);
+            float is_pit = (pits[idx] > 0.5f && pits[idx + 1] > 0.5f) ? 1.0f : 0.0f;
+            float h_ref = (is_pit > 0.5f) ? 0.0f : th;
+            float clr = py[i] - h_ref;
+            if (clr < min_clear) min_clear = clr;
           }
           com_x *= inv_total_mass;
           com_y *= inv_total_mass;
+          com_vy *= inv_total_mass;
+
+          // Incremental Procrustes body-frame rotation around CoM
+          float cross_s = 0.0f;
+          float dot_s = 0.0f;
+          for (int i = 0; i < n_m; ++i) {
+            float rx = px[i] - com_x;
+            float ry = py[i] - com_y;
+            cross_s += m_w[i] * (prev_rx[i] * ry - prev_ry[i] * rx);
+            dot_s += m_w[i] * (prev_rx[i] * rx + prev_ry[i] * ry);
+            prev_rx[i] = rx;
+            prev_ry[i] = ry;
+          }
+          if (cross_s * cross_s + dot_s * dot_s > 1e-8f) {
+            accum_angle += metal::atan2(cross_s, dot_s);
+          }
+
+          if (step > 1) {
+            float ag = metal::abs(com_vy - prev_com_vy) * inv_dt_outer / g_norm;
+            if (ag > peak_accel_g) peak_accel_g = ag;
+          }
+          prev_com_vy = com_vy;
+
+          if (min_clear > max_airborne) max_airborne = min_clear;
 
           float ctf = (com_x - x_start) * inv_dx;
           int cidx = int(metal::floor(ctf));
@@ -442,6 +508,8 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
           fit = max_height;
         } else if (fit_mode == 3) {
           fit = max_com_x - start_com_x;
+        } else if (fit_mode == 4) {
+          fit = max_airborne;
         }
 
         float inv_steps = 1.0f / float(max_steps);
@@ -450,6 +518,8 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
         float std_h = metal::sqrt(var_h);
         float mean_contact = sum_contact_frac * inv_steps;
         float mean_vx = disp / metal::max(1e-6f, float(max_steps) * dt_outer);
+        float total_revs = metal::abs(accum_angle) / 6.28318530718f;
+        float efficiency = metal::max(0.0f, disp) / (1.0f + muscle_effort);
 
         fitness_out[p] = fit;
         descriptors_out[p * 4 + 0] = mean_h;
@@ -460,6 +530,10 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
         metrics_out[p * 4 + 1] = final_com_x;
         metrics_out[p * 4 + 2] = max_com_x;
         metrics_out[p * 4 + 3] = float(finish_step);
+        kinematics_out[p * 4 + 0] = max_airborne;
+        kinematics_out[p * 4 + 1] = total_revs;
+        kinematics_out[p * 4 + 2] = peak_accel_g;
+        kinematics_out[p * 4 + 3] = efficiency;
       )");
 
   int P = batch.popsize;
@@ -498,8 +572,8 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
        mx::contiguous(mx::astype(terrain.pit_mask, mx::float32)),
        meta,
        fparams},
-      {{P}, {P, 4}, {P, 4}},
-      {mx::float32, mx::float32, mx::float32},
+      {{P}, {P, 4}, {P, 4}, {P, 4}},
+      {mx::float32, mx::float32, mx::float32, mx::float32},
       {P, 1, 1},
       {tg, 1, 1},
       {{"MAX_M", bucket_m}},
@@ -507,7 +581,7 @@ SodaraceRolloutResult metal_sodarace_rollout_batch(
       false,
       mx::default_device());
 
-  return SodaraceRolloutResult{outs[0], outs[1], outs[2]};
+  return SodaraceRolloutResult{outs[0], outs[1], outs[2], outs[3]};
 }
 
 // ============================================================================
@@ -552,9 +626,12 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
   std::vector<float> fit_out(static_cast<size_t>(P), 0.0f);
   std::vector<float> desc_out(static_cast<size_t>(P * 4), 0.0f);
   std::vector<float> met_out(static_cast<size_t>(P * 4), 0.0f);
+  std::vector<float> kin_out(static_cast<size_t>(P * 4), 0.0f);
 
   float px[kSodaraceMaxMasses];
   float py[kSodaraceMaxMasses];
+  float prev_rx[kSodaraceMaxMasses];
+  float prev_ry[kSodaraceMaxMasses];
   float vx[kSodaraceMaxMasses];
   float vy[kSodaraceMaxMasses];
   float fx[kSodaraceMaxMasses];
@@ -562,6 +639,8 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
   float inv_m[kSodaraceMaxMasses];
   float m_w[kSodaraceMaxMasses];
   uint8_t fixed[kSodaraceMaxMasses];
+  float inv_dt_outer = 1.0f / std::max(1e-6f, config.dt);
+  float g_norm = std::max(1.0f, std::abs(config.gravity));
 
   for (int p = 0; p < P; ++p) {
     int n_m = std::min(mass_count[p], kSodaraceMaxMasses);
@@ -603,11 +682,25 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
     }
 
     float start_com_x = 0.0f;
-    for (int i = 0; i < n_m; ++i) start_com_x += m_w[i] * px[i];
+    float start_com_y = 0.0f;
+    for (int i = 0; i < n_m; ++i) {
+      start_com_x += m_w[i] * px[i];
+      start_com_y += m_w[i] * py[i];
+    }
     start_com_x *= inv_total_mass;
+    start_com_y *= inv_total_mass;
+    for (int i = 0; i < n_m; ++i) {
+      prev_rx[i] = px[i] - start_com_x;
+      prev_ry[i] = py[i] - start_com_y;
+    }
 
     float max_com_x = start_com_x;
     float max_height = 0.0f;
+    float max_airborne = 0.0f;
+    float accum_angle = 0.0f;
+    float prev_com_vy = 0.0f;
+    float peak_accel_g = 0.0f;
+    float muscle_effort = 0.0f;
     float sum_rel_h = 0.0f;
     float sum_rel_h2 = 0.0f;
     float sum_contact_frac = 0.0f;
@@ -638,6 +731,9 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
           float l_tgt = l0;
           if (is_m > 0.5f) {
             l_tgt = std::max(0.15f * l0, l0 * (1.0f + config.wave_amplitude * amp * std::sin(theta + ph)));
+            if (sub == 0) {
+              muscle_effort += std::abs(config.wave_amplitude * amp * std::cos(theta + ph)) * config.dt;
+            }
           }
 
           float dx = px[b] - px[a];
@@ -677,37 +773,42 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
           sample_terrain_cpu(npx, heights, pits, n_terr, terrain.x_start, inv_dx, th, slope, is_pit);
 
           if (is_pit < 0.5f && npy < th) {
-            sub_contacts += 1;
-            float inv_n = 1.0f / std::sqrt(1.0f + slope * slope);
-            float nx = -slope * inv_n;
-            float ny = inv_n;
-            float tx = ny;
-            float ty = -nx;
-
-            float pen = (th - npy) * ny;
-            npx += nx * pen;
-            npy += ny * pen;
-
-            float vn = nvx * nx + nvy * ny;
-            float vt = nvx * tx + nvy * ty;
-            if (vn < 0.0f) {
-              float e = (-vn > 0.35f) ? config.surface_restitution : 0.0f;
-              float vn_new = -e * vn;
-              float jn = -(1.0f + e) * vn;
-              float max_jt = config.surface_friction * jn;
-              float vt_new = 0.0f;
-              if (std::abs(vt) > max_jt) {
-                vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
-              }
-              if (vn_new == 0.0f) {
-                vt_new *= rest_drag;
-              }
-              nvx = vn_new * nx + vt_new * tx;
-              nvy = vn_new * ny + vt_new * ty;
+            if ((th - npy) > 0.24f) {
+              npx = px[i];
+              nvx = -config.surface_restitution * nvx;
             } else {
-              vt *= touch_drag;
-              nvx = vn * nx + vt * tx;
-              nvy = vn * ny + vt * ty;
+              sub_contacts += 1;
+              float inv_n = 1.0f / std::sqrt(1.0f + slope * slope);
+              float nx = -slope * inv_n;
+              float ny = inv_n;
+              float tx = ny;
+              float ty = -nx;
+
+              float pen = (th - npy) * ny;
+              npx += nx * pen;
+              npy += ny * pen;
+
+              float vn = nvx * nx + nvy * ny;
+              float vt = nvx * tx + nvy * ty;
+              if (vn < 0.0f) {
+                float e = (-vn > 0.35f) ? config.surface_restitution : 0.0f;
+                float vn_new = -e * vn;
+                float jn = -(1.0f + e) * vn;
+                float max_jt = config.surface_friction * jn;
+                float vt_new = 0.0f;
+                if (std::abs(vt) > max_jt) {
+                  vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
+                }
+                if (vn_new == 0.0f) {
+                  vt_new *= rest_drag;
+                }
+                nvx = vn_new * nx + vt_new * tx;
+                nvy = vn_new * ny + vt_new * ty;
+              } else {
+                vt *= touch_drag;
+                nvx = vn * nx + vt * tx;
+                nvy = vn * ny + vt * ty;
+              }
             }
           }
 
@@ -740,13 +841,38 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
         }
       }
 
-      float com_x = 0.0f, com_y = 0.0f;
+      float com_x = 0.0f, com_y = 0.0f, com_vy = 0.0f;
+      float min_clear = 1e9f;
       for (int i = 0; i < n_m; ++i) {
         com_x += m_w[i] * px[i];
         com_y += m_w[i] * py[i];
+        com_vy += m_w[i] * vy[i];
+        float th = 0.0f, ts = 0.0f, tp = 0.0f;
+        sample_terrain_cpu(px[i], heights, pits, n_terr, terrain.x_start, inv_dx, th, ts, tp);
+        float h_ref = (tp > 0.5f) ? 0.0f : th;
+        min_clear = std::min(min_clear, py[i] - h_ref);
       }
       com_x *= inv_total_mass;
       com_y *= inv_total_mass;
+      com_vy *= inv_total_mass;
+
+      float cross_s = 0.0f, dot_s = 0.0f;
+      for (int i = 0; i < n_m; ++i) {
+        float rx = px[i] - com_x;
+        float ry = py[i] - com_y;
+        cross_s += m_w[i] * (prev_rx[i] * ry - prev_ry[i] * rx);
+        dot_s += m_w[i] * (prev_rx[i] * rx + prev_ry[i] * ry);
+        prev_rx[i] = rx;
+        prev_ry[i] = ry;
+      }
+      if (cross_s * cross_s + dot_s * dot_s > 1e-8f) {
+        accum_angle += std::atan2(cross_s, dot_s);
+      }
+      if (step > 1) {
+        peak_accel_g = std::max(peak_accel_g, std::abs(com_vy - prev_com_vy) * inv_dt_outer / g_norm);
+      }
+      prev_com_vy = com_vy;
+      max_airborne = std::max(max_airborne, min_clear);
 
       float h_com = 0.0f, s_com = 0.0f, p_com = 0.0f;
       sample_terrain_cpu(com_x, heights, pits, n_terr, terrain.x_start, inv_dx, h_com, s_com, p_com);
@@ -768,7 +894,7 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
 
     float disp = final_com_x - start_com_x;
     fit_out[static_cast<size_t>(p)] = compute_fitness_cpu(
-        config.fitness_mode, start_com_x, final_com_x, max_com_x, max_height,
+        config.fitness_mode, start_com_x, final_com_x, max_com_x, max_height, max_airborne,
         finish_step, config.max_steps, terrain.finish_x);
 
     float inv_steps = 1.0f / static_cast<float>(config.max_steps);
@@ -777,6 +903,8 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
     float std_h = std::sqrt(var_h);
     float mean_contact = sum_contact_frac * inv_steps;
     float mean_vx = disp / std::max(1e-6f, static_cast<float>(config.max_steps) * config.dt);
+    float total_revs = std::abs(accum_angle) / (2.0f * kPi);
+    float efficiency = std::max(0.0f, disp) / (1.0f + muscle_effort);
 
     desc_out[static_cast<size_t>(p * 4 + 0)] = mean_h;
     desc_out[static_cast<size_t>(p * 4 + 1)] = std_h;
@@ -786,12 +914,17 @@ SodaraceRolloutResult cpu_sodarace_rollout_batch(
     met_out[static_cast<size_t>(p * 4 + 1)] = final_com_x;
     met_out[static_cast<size_t>(p * 4 + 2)] = max_com_x;
     met_out[static_cast<size_t>(p * 4 + 3)] = static_cast<float>(finish_step);
+    kin_out[static_cast<size_t>(p * 4 + 0)] = max_airborne;
+    kin_out[static_cast<size_t>(p * 4 + 1)] = total_revs;
+    kin_out[static_cast<size_t>(p * 4 + 2)] = peak_accel_g;
+    kin_out[static_cast<size_t>(p * 4 + 3)] = efficiency;
   }
 
   return SodaraceRolloutResult{
       mx::array(fit_out.data(), {P}, mx::float32),
       mx::array(desc_out.data(), {P, 4}, mx::float32),
       mx::array(met_out.data(), {P, 4}, mx::float32),
+      mx::array(kin_out.data(), {P, 4}, mx::float32),
   };
 }
 
@@ -901,10 +1034,54 @@ SodaraceTerrain sodarace_terrain_preset(
         h[static_cast<size_t>(i)] = 0.18f * d * d;
       }
     }
+  } else if (name == "chasm") {
+    // Hardware Invention Challenge: Gap-Crossing Chasms (forces jumpers, vaulters, or truss bridges!)
+    for (int i = 0; i < n_samples; ++i) {
+      float x = x_start + static_cast<float>(i) * dx;
+      // Gentle launch lip before each chasm
+      if (x > 2.6f && x <= 3.8f) {
+        h[static_cast<size_t>(i)] = 0.25f * ((x - 2.6f) / 1.2f);
+      } else if (x > 3.8f && x < 6.0f) {
+        pit[static_cast<size_t>(i)] = 1.0f;
+        h[static_cast<size_t>(i)] = 0.0f;
+      } else if (x > 10.6f && x <= 11.8f) {
+        h[static_cast<size_t>(i)] = 0.30f * ((x - 10.6f) / 1.2f);
+      } else if (x > 11.8f && x < 14.4f) {
+        pit[static_cast<size_t>(i)] = 1.0f;
+        h[static_cast<size_t>(i)] = 0.0f;
+      }
+    }
+  } else if (name == "cliff") {
+    // Hardware Invention Challenge: Steep Ascending Cliff Ledges
+    for (int i = 0; i < n_samples; ++i) {
+      float x = x_start + static_cast<float>(i) * dx;
+      if (x > 2.5f) {
+        int step_idx = static_cast<int>(std::floor((x - 2.5f) / 2.2f));
+        float local = (x - 2.5f) - static_cast<float>(step_idx) * 2.2f;
+        float riser = clampf(local / 0.25f, 0.0f, 1.0f);
+        h[static_cast<size_t>(i)] = 0.42f * (static_cast<float>(step_idx) + riser);
+      }
+    }
+  } else if (name == "tunnel") {
+    // Hardware Invention Challenge: Low-Clearance Cave Tunnel (forces compact crawlers/snakes!)
+    use_ceil = true;
+    ceil_y = 1.65f;
+    for (int i = 0; i < n_samples; ++i) {
+      float x = x_start + static_cast<float>(i) * dx;
+      float r = ramp_in(x, 2.2f, 1.5f);
+      h[static_cast<size_t>(i)] = r * 0.22f * std::sin(0.95f * (x - 2.2f));
+    }
+  } else if (name == "ice") {
+    // Hardware Invention Challenge: Near-Frictionless Ice (paired with low surface_friction in Python)
+    for (int i = 0; i < n_samples; ++i) {
+      float x = x_start + static_cast<float>(i) * dx;
+      float r = ramp_in(x, 2.5f, 2.0f);
+      h[static_cast<size_t>(i)] = r * 0.08f * std::sin(0.4f * (x - 2.5f));
+    }
   } else {
     throw std::invalid_argument(
         "Unknown Sodarace terrain preset '" + name +
-        "'. Expected one of: flat, hills, bumpy, stairs, hurdles, agility, bowl");
+        "'. Expected one of: flat, hills, bumpy, stairs, hurdles, agility, bowl, chasm, cliff, tunnel, ice");
   }
 
   return SodaraceTerrain{
@@ -1176,12 +1353,26 @@ SodaraceTrajectory sodarace_record(
   float theta = config.wave_phase;
   record_frame(0, theta);
   float start_com_x = traj_com[0];
+  float start_com_y = traj_com[1];
+  float prev_rx[kSodaraceMaxMasses];
+  float prev_ry[kSodaraceMaxMasses];
+  for (int i = 0; i < n_m; ++i) {
+    prev_rx[i] = px[i] - start_com_x;
+    prev_ry[i] = py[i] - start_com_y;
+  }
   float max_com_x = start_com_x;
   float max_height = 0.0f;
+  float max_airborne = 0.0f;
+  float accum_angle = 0.0f;
+  float prev_com_vy = 0.0f;
+  float peak_accel_g = 0.0f;
+  float muscle_effort = 0.0f;
   float sum_rel_h = 0.0f;
   float sum_rel_h2 = 0.0f;
   float sum_contact_frac = 0.0f;
   int finish_step = -1;
+  float inv_dt_outer = 1.0f / std::max(1e-6f, config.dt);
+  float g_norm = std::max(1.0f, std::abs(config.gravity));
 
   for (int step = 0; step < config.max_steps; ++step) {
     int step_contacts = 0;
@@ -1206,6 +1397,9 @@ SodaraceTrajectory sodarace_record(
         float l_tgt = l0;
         if (is_m > 0.5f) {
           l_tgt = std::max(0.15f * l0, l0 * (1.0f + config.wave_amplitude * amp * std::sin(theta + ph)));
+          if (sub == 0) {
+            muscle_effort += std::abs(config.wave_amplitude * amp * std::cos(theta + ph)) * config.dt;
+          }
         }
 
         float dx = px[b] - px[a];
@@ -1245,38 +1439,43 @@ SodaraceTrajectory sodarace_record(
         sample_terrain_cpu(npx, heights, pits, n_terr, terrain.x_start, inv_dx, th, slope, is_pit);
 
         if (is_pit < 0.5f && npy < th) {
-          cflag[i] = 1;
-          sub_contacts += 1;
-          float inv_n = 1.0f / std::sqrt(1.0f + slope * slope);
-          float nx = -slope * inv_n;
-          float ny = inv_n;
-          float tx = ny;
-          float ty = -nx;
-
-          float pen = (th - npy) * ny;
-          npx += nx * pen;
-          npy += ny * pen;
-
-          float vn = nvx * nx + nvy * ny;
-          float vt = nvx * tx + nvy * ty;
-          if (vn < 0.0f) {
-            float e = (-vn > 0.35f) ? config.surface_restitution : 0.0f;
-            float vn_new = -e * vn;
-            float jn = -(1.0f + e) * vn;
-            float max_jt = config.surface_friction * jn;
-            float vt_new = 0.0f;
-            if (std::abs(vt) > max_jt) {
-              vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
-            }
-            if (vn_new == 0.0f) {
-              vt_new *= rest_drag;
-            }
-            nvx = vn_new * nx + vt_new * tx;
-            nvy = vn_new * ny + vt_new * ty;
+          if ((th - npy) > 0.24f) {
+            npx = px[i];
+            nvx = -config.surface_restitution * nvx;
           } else {
-            vt *= touch_drag;
-            nvx = vn * nx + vt * tx;
-            nvy = vn * ny + vt * ty;
+            cflag[i] = 1;
+            sub_contacts += 1;
+            float inv_n = 1.0f / std::sqrt(1.0f + slope * slope);
+            float nx = -slope * inv_n;
+            float ny = inv_n;
+            float tx = ny;
+            float ty = -nx;
+
+            float pen = (th - npy) * ny;
+            npx += nx * pen;
+            npy += ny * pen;
+
+            float vn = nvx * nx + nvy * ny;
+            float vt = nvx * tx + nvy * ty;
+            if (vn < 0.0f) {
+              float e = (-vn > 0.35f) ? config.surface_restitution : 0.0f;
+              float vn_new = -e * vn;
+              float jn = -(1.0f + e) * vn;
+              float max_jt = config.surface_friction * jn;
+              float vt_new = 0.0f;
+              if (std::abs(vt) > max_jt) {
+                vt_new = vt - ((vt > 0.0f) ? max_jt : -max_jt);
+              }
+              if (vn_new == 0.0f) {
+                vt_new *= rest_drag;
+              }
+              nvx = vn_new * nx + vt_new * tx;
+              nvy = vn_new * ny + vt_new * ty;
+            } else {
+              vt *= touch_drag;
+              nvx = vn * nx + vt * tx;
+              nvy = vn * ny + vt * ty;
+            }
           }
         }
 
@@ -1312,6 +1511,32 @@ SodaraceTrajectory sodarace_record(
     record_frame(step + 1, theta);
     float com_x = traj_com[static_cast<size_t>((step + 1) * 2 + 0)];
     float com_y = traj_com[static_cast<size_t>((step + 1) * 2 + 1)];
+    float com_vy = 0.0f;
+    float min_clear = 1e9f;
+    float cross_s = 0.0f, dot_s = 0.0f;
+    for (int i = 0; i < n_m; ++i) {
+      com_vy += m_w[i] * vy[i];
+      float th = 0.0f, ts = 0.0f, tp = 0.0f;
+      sample_terrain_cpu(px[i], heights, pits, n_terr, terrain.x_start, inv_dx, th, ts, tp);
+      float h_ref = (tp > 0.5f) ? 0.0f : th;
+      min_clear = std::min(min_clear, py[i] - h_ref);
+      float rx = px[i] - com_x;
+      float ry = py[i] - com_y;
+      cross_s += m_w[i] * (prev_rx[i] * ry - prev_ry[i] * rx);
+      dot_s += m_w[i] * (prev_rx[i] * rx + prev_ry[i] * ry);
+      prev_rx[i] = rx;
+      prev_ry[i] = ry;
+    }
+    com_vy *= inv_total_mass;
+    if (cross_s * cross_s + dot_s * dot_s > 1e-8f) {
+      accum_angle += std::atan2(cross_s, dot_s);
+    }
+    if (step > 1) {
+      peak_accel_g = std::max(peak_accel_g, std::abs(com_vy - prev_com_vy) * inv_dt_outer / g_norm);
+    }
+    prev_com_vy = com_vy;
+    max_airborne = std::max(max_airborne, min_clear);
+
     float h_com = 0.0f, s_com = 0.0f, p_com = 0.0f;
     sample_terrain_cpu(com_x, heights, pits, n_terr, terrain.x_start, inv_dx, h_com, s_com, p_com);
     float rel_h = std::max(0.0f, com_y - h_com);
@@ -1329,7 +1554,7 @@ SodaraceTrajectory sodarace_record(
   float final_com_x = traj_com[static_cast<size_t>((T - 1) * 2 + 0)];
   float disp = final_com_x - start_com_x;
   float fit = compute_fitness_cpu(
-      config.fitness_mode, start_com_x, final_com_x, max_com_x, max_height,
+      config.fitness_mode, start_com_x, final_com_x, max_com_x, max_height, max_airborne,
       finish_step, config.max_steps, terrain.finish_x);
 
   float inv_steps = 1.0f / static_cast<float>(config.max_steps);
@@ -1338,7 +1563,10 @@ SodaraceTrajectory sodarace_record(
   float std_h = std::sqrt(var_h);
   float mean_contact = sum_contact_frac * inv_steps;
   float mean_vx = disp / std::max(1e-6f, static_cast<float>(config.max_steps) * config.dt);
+  float total_revs = std::abs(accum_angle) / (2.0f * kPi);
+  float efficiency = std::max(0.0f, disp) / (1.0f + muscle_effort);
   float desc_arr[4] = {mean_h, std_h, mean_contact, mean_vx};
+  float kin_arr[4] = {max_airborne, total_revs, peak_accel_g, efficiency};
 
   return SodaraceTrajectory{
       mx::array(traj_xy.data(), {T, n_m, 2}, mx::float32),
@@ -1347,10 +1575,13 @@ SodaraceTrajectory sodarace_record(
       mx::array(traj_com.data(), {T, 2}, mx::float32),
       mx::array(traj_theta.data(), {T}, mx::float32),
       mx::array(desc_arr, {4}, mx::float32),
+      mx::array(kin_arr, {4}, mx::float32),
       start_com_x,
       final_com_x,
       max_com_x,
       max_height,
+      max_airborne,
+      total_revs,
       disp,
       fit,
       finish_step,

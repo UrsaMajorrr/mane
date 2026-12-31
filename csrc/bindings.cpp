@@ -2598,7 +2598,8 @@ NB_MODULE(_core, m) {
       .value("Distance", mane::SodaraceFitnessMode::Distance)
       .value("Sprint", mane::SodaraceFitnessMode::Sprint)
       .value("Height", mane::SodaraceFitnessMode::Height)
-      .value("MaxDistance", mane::SodaraceFitnessMode::MaxDistance);
+      .value("MaxDistance", mane::SodaraceFitnessMode::MaxDistance)
+      .value("AirborneJump", mane::SodaraceFitnessMode::AirborneJump);
 
   nb::class_<mane::SodaraceConfig>(m, "SodaraceConfig")
       .def(nb::init<>())
@@ -2685,7 +2686,8 @@ NB_MODULE(_core, m) {
   nb::class_<mane::SodaraceRolloutResult>(m, "SodaraceRolloutResult")
       .def_ro("fitness", &mane::SodaraceRolloutResult::fitness)
       .def_ro("descriptors", &mane::SodaraceRolloutResult::descriptors)
-      .def_ro("metrics", &mane::SodaraceRolloutResult::metrics);
+      .def_ro("metrics", &mane::SodaraceRolloutResult::metrics)
+      .def_ro("kinematics", &mane::SodaraceRolloutResult::kinematics);
 
   nb::class_<mane::SodaraceTrajectory>(m, "SodaraceTrajectory")
       .def_ro("mass_xy", &mane::SodaraceTrajectory::mass_xy)
@@ -2694,10 +2696,13 @@ NB_MODULE(_core, m) {
       .def_ro("com_xy", &mane::SodaraceTrajectory::com_xy)
       .def_ro("wave_theta", &mane::SodaraceTrajectory::wave_theta)
       .def_ro("descriptors", &mane::SodaraceTrajectory::descriptors)
+      .def_ro("kinematics", &mane::SodaraceTrajectory::kinematics)
       .def_ro("start_com_x", &mane::SodaraceTrajectory::start_com_x)
       .def_ro("final_com_x", &mane::SodaraceTrajectory::final_com_x)
       .def_ro("max_com_x", &mane::SodaraceTrajectory::max_com_x)
       .def_ro("max_height", &mane::SodaraceTrajectory::max_height)
+      .def_ro("max_airborne", &mane::SodaraceTrajectory::max_airborne)
+      .def_ro("total_revolutions", &mane::SodaraceTrajectory::total_revolutions)
       .def_ro("distance", &mane::SodaraceTrajectory::distance)
       .def_ro("fitness", &mane::SodaraceTrajectory::fitness)
       .def_ro("finish_step", &mane::SodaraceTrajectory::finish_step);
